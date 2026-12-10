@@ -1,0 +1,543 @@
+import Foundation
+import SwiftUI
+
+struct ExperienceRootView: View {
+    @ObservedObject var model: ExperienceModel
+
+    var body: some View {
+        ZStack {
+            SeaGlassTheme.background.ignoresSafeArea()
+
+            Group {
+                switch model.step {
+                case .welcome:
+                    WelcomeScreen(model: model)
+                case .capture:
+                    CaptureScreen(model: model)
+                case .review:
+                    ReviewScreen(model: model)
+                case .solving:
+                    SolvingScreen(model: model)
+                case .result:
+                    ResultScreen(model: model)
+                }
+            }
+            .padding(28)
+        }
+        .sheet(isPresented: $model.isSettingsPresented) {
+            SettingsScreen(model: model)
+        }
+        .alert(
+            "진행할 수 없어요",
+            isPresented: Binding(
+                get: { model.errorMessage != nil },
+                set: { if !$0 { model.errorMessage = nil } }
+            )
+        ) {
+            Button("확인", role: .cancel) { model.errorMessage = nil }
+        } message: {
+            Text(model.errorMessage ?? "다시 시도해 주세요.")
+        }
+    }
+}
+
+private struct WelcomeScreen: View {
+    @ObservedObject var model: ExperienceModel
+
+    var body: some View {
+        HStack(spacing: 32) {
+            VStack(alignment: .leading, spacing: 22) {
+                HStack {
+                    Label("송도고등학교 수학체험부", systemImage: "function")
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(SeaGlassTheme.oceanDark)
+                    Spacer()
+                    Button {
+                        model.isSettingsPresented = true
+                    } label: {
+                        Label("운영 설정", systemImage: "gearshape.fill")
+                    }
+                    .buttonStyle(SecondaryActionButtonStyle())
+                }
+
+                Spacer(minLength: 0)
+
+                Text("공간 활용도 만점의 비결")
+                    .font(.title2.weight(.bold))
+                    .foregroundStyle(SeaGlassTheme.ocean)
+                Text("NFP와 민코프스키 합으로\n바다유리 키링 배치하기")
+                    .font(.system(size: 48, weight: .black, design: .rounded))
+                    .foregroundStyle(SeaGlassTheme.ink)
+                    .minimumScaleFactor(0.75)
+                Text("LiDAR로 촬영 평면을 실측하고, RGB 영상에서 찾은 바다유리 윤곽을 틀 안에 겹치지 않게 배치해 봐요.")
+                    .font(.title3)
+                    .foregroundStyle(SeaGlassTheme.mutedInk)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 14) {
+                    Button {
+                        model.beginExperience()
+                    } label: {
+                        Label("LiDAR 체험 시작", systemImage: "viewfinder.circle.fill")
+                    }
+                    .buttonStyle(PrimaryActionButtonStyle())
+
+                    Button {
+                        model.beginDemoExperience()
+                    } label: {
+                        Label("촬영 없이 데모", systemImage: "play.rectangle.fill")
+                    }
+                    .buttonStyle(SecondaryActionButtonStyle())
+                }
+
+                Text("권장 기기: LiDAR가 있는 iPad Pro 12.9형 5·6세대 · 세로 거치대와 무광 측정 매트 사용")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(SeaGlassTheme.mutedInk)
+
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            ConceptJourneyCard()
+                .frame(maxWidth: 430)
+        }
+    }
+}
+
+private struct ConceptJourneyCard: View {
+    private let steps = [
+        ("1", "인천항·인천공항", "제각각인 화물을 어떻게 더 많이 실을까?"),
+        ("2", "테셀레이션", "같은 모양은 틈없이 채울 수 있어요."),
+        ("3", "Nesting Problem", "모양이 모두 다르면 최적화 문제가 돼요."),
+        ("4", "NFP", "두 모양이 겹치는 상대 위치를 표시해요."),
+        ("5", "민코프스키 합", "NFP의 충돌 영역을 벡터 합으로 만들어요."),
+        ("6", "바다유리 키링", "추천 배치대로 놓고 레진으로 완성해요.")
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("오늘의 수학 여행")
+                .font(.title2.weight(.black))
+                .foregroundStyle(SeaGlassTheme.ink)
+            ForEach(steps.indices, id: \.self) { index in
+                let step = steps[index]
+                HStack(alignment: .top, spacing: 13) {
+                    Text(step.0)
+                        .font(.headline.weight(.black))
+                        .foregroundStyle(.white)
+                        .frame(width: 34, height: 34)
+                        .background(SeaGlassTheme.ocean, in: Circle())
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(step.1).font(.headline.weight(.bold))
+                        Text(step.2)
+                            .font(.subheadline)
+                            .foregroundStyle(SeaGlassTheme.mutedInk)
+                    }
+                }
+            }
+        }
+        .boothCard(padding: 26)
+    }
+}
+
+private struct CaptureScreen: View {
+    @ObservedObject var model: ExperienceModel
+
+    var body: some View {
+        VStack(spacing: 18) {
+            ScreenHeader(
+                eyebrow: "1 · 펼쳐서 촬영",
+                title: "바다유리를 서로 떨어뜨려 놓아 주세요",
+                detail: "점선 안에 10개 이하로 놓고, iPad와 측정 매트가 평행하도록 잠시 멈춰 주세요.",
+                onBack: model.startOver
+            )
+
+            ZStack {
+                Group {
+                    if let lidar = model.captureService as? ARKitCaptureService {
+                        ARCameraPreview(service: lidar)
+                    } else {
+                        DemoCapturePreview()
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .stroke(.white, style: StrokeStyle(lineWidth: 4, dash: [14, 10]))
+                    .padding(52)
+                    .shadow(color: .black.opacity(0.35), radius: 3)
+
+                VStack {
+                    HStack {
+                        DemoModeBadge(title: model.captureService.sourceName)
+                        Spacer()
+                        Label("서로 닿지 않게", systemImage: "arrow.left.and.right")
+                            .font(.subheadline.weight(.bold))
+                            .padding(10)
+                            .background(.white.opacity(0.88), in: Capsule())
+                    }
+                    Spacer()
+                    Text("손을 치우고 매트가 화면 안에 모두 보이게 해 주세요")
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 12)
+                        .background(.black.opacity(0.48), in: Capsule())
+                }
+                .padding(22)
+            }
+            .frame(maxHeight: .infinity)
+
+            HStack(spacing: 16) {
+                Label("LiDAR: 평면·거리", systemImage: "sensor.tag.radiowaves.forward")
+                Label("RGB: 정밀 윤곽", systemImage: "camera.metering.matrix")
+                Spacer()
+                if model.isWorking { ProgressView().controlSize(.large) }
+                Button {
+                    Task { await model.capture() }
+                } label: {
+                    Label(model.isWorking ? "측정 중…" : "촬영하고 측정", systemImage: "camera.fill")
+                }
+                .buttonStyle(PrimaryActionButtonStyle())
+                .disabled(model.isWorking)
+            }
+            .font(.subheadline.weight(.semibold))
+        }
+        .onDisappear {
+            (model.captureService as? ARKitCaptureService)?.pause()
+        }
+    }
+}
+
+private struct DemoCapturePreview: View {
+    var body: some View {
+        ZStack {
+            LinearGradient(colors: [SeaGlassTheme.sand, .white], startPoint: .top, endPoint: .bottom)
+            ForEach(0..<7, id: \.self) { index in
+                let colors = SeaGlassColorToken.allCases
+                Capsule()
+                    .fill(colors[index % colors.count].swiftUIColor.opacity(0.78))
+                    .frame(width: CGFloat(62 + (index * 13) % 34), height: CGFloat(48 + (index * 17) % 30))
+                    .rotationEffect(.degrees(Double(index * 31)))
+                    .offset(x: CGFloat((index % 4) * 130 - 190), y: CGFloat((index / 4) * 150 - 65))
+            }
+            VStack {
+                Image(systemName: "play.rectangle.on.rectangle.fill")
+                    .font(.system(size: 52))
+                Text("데모 윤곽을 불러옵니다")
+                    .font(.title3.weight(.bold))
+            }
+            .foregroundStyle(SeaGlassTheme.oceanDark)
+        }
+    }
+}
+
+private struct ReviewScreen: View {
+    @ObservedObject var model: ExperienceModel
+
+    var body: some View {
+        VStack(spacing: 18) {
+            ScreenHeader(
+                eyebrow: "2 · 윤곽 확인",
+                title: "인식한 바다유리를 확인해 주세요",
+                detail: model.recognitionDraft?.sourceDescription ?? "측정 결과",
+                onBack: model.retake
+            )
+
+            HStack(alignment: .top, spacing: 22) {
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), spacing: 14)], spacing: 14) {
+                        ForEach(model.recognitionDraft?.pieces ?? []) { piece in
+                            PieceReviewCard(piece: piece) { model.togglePiece(piece.id) }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity)
+
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("측정 요약")
+                        .font(.title2.weight(.black))
+                    MetricChip(icon: "square.on.square", title: "찾은 조각", value: "\(model.recognitionDraft?.pieces.count ?? 0)개")
+                    MetricChip(icon: "checkmark.circle", title: "계산에 포함", value: "\(model.includedPieces.count)개")
+                    MetricChip(
+                        icon: "square.dashed",
+                        title: "티코스터 틀",
+                        value: "\(Int(model.configuration.frameSize.width)) × \(Int(model.configuration.frameSize.height)) mm"
+                    )
+                    Divider()
+                    Text("윤곽이 이상한 조각은 눌러서 제외하고 다시 촬영할 수 있어요.")
+                        .font(.body)
+                        .foregroundStyle(SeaGlassTheme.mutedInk)
+                    Spacer()
+                    Button(action: model.startSolving) {
+                        Label("추천 배치 계산", systemImage: "sparkles")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(PrimaryActionButtonStyle())
+                    .disabled(model.includedPieces.isEmpty)
+                    Button(action: model.retake) {
+                        Label("다시 촬영", systemImage: "camera.rotate")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(SecondaryActionButtonStyle())
+                }
+                .frame(width: 310)
+                .boothCard()
+            }
+            .frame(maxHeight: .infinity)
+        }
+    }
+}
+
+private struct PieceReviewCard: View {
+    let piece: RecognizedSeaGlass
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 13) {
+                SeaGlassPieceView(piece: piece, label: piece.label.components(separatedBy: " ").last)
+                    .frame(width: 76, height: 68)
+                    .opacity(piece.isIncluded ? 1 : 0.35)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(piece.label).font(.headline.weight(.bold))
+                    Text("\(piece.size.width, specifier: "%.1f") × \(piece.size.height, specifier: "%.1f") mm")
+                        .font(.subheadline.monospacedDigit())
+                    Text("인식 \(Int(piece.confidence * 100))%")
+                        .font(.caption)
+                        .foregroundStyle(SeaGlassTheme.mutedInk)
+                }
+                Spacer()
+                Image(systemName: piece.isIncluded ? "checkmark.circle.fill" : "circle")
+                    .font(.title2)
+                    .foregroundStyle(piece.isIncluded ? SeaGlassTheme.ocean : SeaGlassTheme.mutedInk)
+            }
+            .foregroundStyle(SeaGlassTheme.ink)
+            .padding(14)
+            .background(.white.opacity(0.94), in: RoundedRectangle(cornerRadius: 20))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(piece.label), \(piece.isIncluded ? "포함" : "제외")")
+    }
+}
+
+private struct SolvingScreen: View {
+    @ObservedObject var model: ExperienceModel
+
+    var body: some View {
+        let snapshot = model.currentSnapshot ?? .preparing(candidateLimit: model.configuration.candidateBudget.rawValue)
+
+        VStack(spacing: 18) {
+            ScreenHeader(
+                eyebrow: "3 · NFP와 민코프스키 합",
+                title: snapshot.statusTitle,
+                detail: snapshot.statusDetail
+            )
+
+            HStack(spacing: 22) {
+                NestingBoardView(
+                    pieces: model.includedPieces,
+                    placements: snapshot.placements,
+                    frameSize: model.configuration.frameSize,
+                    edgeMargin: model.configuration.edgeMargin
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                VStack(alignment: .leading, spacing: 18) {
+                    Text("실제 탐색 진행")
+                        .font(.title2.weight(.black))
+                    ProgressView(value: snapshot.progress)
+                        .tint(SeaGlassTheme.ocean)
+                        .scaleEffect(x: 1, y: 2, anchor: .center)
+                    Text("후보 \(snapshot.candidateIndex.formatted()) / \(snapshot.candidateLimit.formatted())")
+                        .font(.title3.monospacedDigit().weight(.bold))
+                    MetricChip(icon: "checkmark.seal", title: "현재 배치", value: "\(snapshot.placements.count)/\(model.includedPieces.count)개")
+
+                    Divider()
+                    Label("NFP = A ⊕ (−B)", systemImage: "function")
+                        .font(.title3.weight(.black))
+                        .foregroundStyle(SeaGlassTheme.oceanDark)
+                    Text("한 도형과 원점 대칭한 다른 도형의 민코프스키 합을 만들면, 두 도형이 겹치는 상대 위치의 영역을 알 수 있어요.")
+                        .font(.body)
+                        .foregroundStyle(SeaGlassTheme.mutedInk)
+                    Text("화면에는 알고리즘이 실제로 평가한 대표 후보와 현재 최고안만 표시합니다.")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(SeaGlassTheme.warning)
+                    Spacer()
+                    Button(role: .cancel, action: model.cancelSolving) {
+                        Label("계산 취소", systemImage: "xmark.circle")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(SecondaryActionButtonStyle())
+                }
+                .frame(width: 330)
+                .boothCard()
+            }
+        }
+    }
+}
+
+private struct ResultScreen: View {
+    @ObservedObject var model: ExperienceModel
+
+    var body: some View {
+        let recommendation = model.recommendation
+        let placements = recommendation?.placements ?? []
+
+        VStack(spacing: 18) {
+            ScreenHeader(
+                eyebrow: "4 · 결과",
+                title: "탐색한 후보 중 추천 배치",
+                detail: recommendation?.explanation ?? "추천 배치를 준비했습니다."
+            )
+
+            HStack(spacing: 22) {
+                NestingBoardView(
+                    pieces: model.includedPieces,
+                    placements: placements,
+                    frameSize: model.configuration.frameSize,
+                    edgeMargin: model.configuration.edgeMargin,
+                    showsSequenceNumbers: true
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        Text("배치 결과")
+                            .font(.title2.weight(.black))
+                        MetricChip(
+                            icon: "square.grid.3x3.fill",
+                            title: "배치된 조각",
+                            value: "\(recommendation?.placements.count ?? 0)/\(model.includedPieces.count)개"
+                        )
+                        MetricChip(
+                            icon: "point.3.connected.trianglepath.dotted",
+                            title: "비교한 후보",
+                            value: (recommendation?.exploredCandidates ?? 0).formatted()
+                        )
+                        MetricChip(
+                            icon: "percent",
+                            title: "배치 윤곽 면적 비율",
+                            value: (recommendation?.fillRatio ?? 0).formatted(.percent.precision(.fractionLength(1)))
+                        )
+                        MetricChip(
+                            icon: "timer",
+                            title: "계산 시간",
+                            value: String(format: "%.2f초", recommendation?.elapsedSeconds ?? 0)
+                        )
+
+                        Divider()
+                        Text("놓는 순서")
+                            .font(.headline.weight(.black))
+                        ForEach(placements.indices, id: \.self) { index in
+                            let placement = placements[index]
+                            HStack {
+                                Text("\(index + 1)")
+                                    .font(.headline.weight(.black))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 30, height: 30)
+                                    .background(SeaGlassTheme.ocean, in: Circle())
+                                Text(model.includedPieces.first(where: { $0.id == placement.pieceID })?.label ?? "바다유리")
+                                Spacer()
+                                Text("\(Int(placement.rotationDegrees))°")
+                                    .monospacedDigit()
+                            }
+                        }
+
+                        Divider()
+                        Text("배치도를 보고 바다유리를 놓은 뒤, UV 레진 작업은 진행요원의 안내를 따라 주세요.")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(SeaGlassTheme.mutedInk)
+
+                        Button(action: model.startOver) {
+                            Label("다음 체험자", systemImage: "arrow.counterclockwise")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(PrimaryActionButtonStyle())
+                        Button(action: model.returnToReview) {
+                            Label("조각 선택으로 돌아가기", systemImage: "chevron.backward")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(SecondaryActionButtonStyle())
+                    }
+                    .boothCard()
+                }
+                .frame(width: 340)
+            }
+        }
+    }
+}
+
+private struct SettingsScreen: View {
+    @ObservedObject var model: ExperienceModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("티코스터 틀") {
+                    Stepper(value: width, in: 50...200, step: 5) {
+                        LabeledContent("가로", value: "\(Int(model.configuration.frameSize.width)) mm")
+                    }
+                    Stepper(value: height, in: 50...200, step: 5) {
+                        LabeledContent("세로", value: "\(Int(model.configuration.frameSize.height)) mm")
+                    }
+                    Stepper(value: edgeMargin, in: 0...12, step: 0.5) {
+                        LabeledContent("틀 가장자리 여백", value: "\(model.configuration.edgeMargin, specifier: "%.1f") mm")
+                    }
+                    Stepper(value: pieceGap, in: 0...8, step: 0.5) {
+                        LabeledContent("바다유리 사이 간격", value: "\(model.configuration.pieceGap, specifier: "%.1f") mm")
+                    }
+                }
+
+                Section("탐색") {
+                    Toggle("회전 허용", isOn: allowsRotation)
+                    Picker("후보 탐색량", selection: candidateBudget) {
+                        ForEach(CandidateBudget.allCases) { budget in
+                            Text("\(budget.title) · \(budget.rawValue.formatted())개").tag(budget)
+                        }
+                    }
+                    Toggle("동작 줄이기", isOn: reduceMotion)
+                }
+
+                Section("측정 안내") {
+                    Text("LiDAR는 측정 매트의 평면과 실제 단위를 복원하고, RGB 영상은 바다유리의 정밀 윤곽을 찾습니다. 행사 전 규격 시험편으로 오차를 확인해 여백을 조정하세요.")
+                }
+
+                Section {
+                    Button("기본값으로 되돌리기", role: .destructive) {
+                        model.configuration = .default
+                    }
+                }
+            }
+            .navigationTitle("운영 설정")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("완료") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private var width: Binding<Double> {
+        Binding(get: { model.configuration.frameSize.width }, set: { model.configuration.frameSize.width = $0 })
+    }
+    private var height: Binding<Double> {
+        Binding(get: { model.configuration.frameSize.height }, set: { model.configuration.frameSize.height = $0 })
+    }
+    private var edgeMargin: Binding<Double> {
+        Binding(get: { model.configuration.edgeMargin }, set: { model.configuration.edgeMargin = $0 })
+    }
+    private var pieceGap: Binding<Double> {
+        Binding(get: { model.configuration.pieceGap }, set: { model.configuration.pieceGap = $0 })
+    }
+    private var allowsRotation: Binding<Bool> {
+        Binding(get: { model.configuration.allowsRotation }, set: { model.configuration.allowsRotation = $0 })
+    }
+    private var candidateBudget: Binding<CandidateBudget> {
+        Binding(get: { model.configuration.candidateBudget }, set: { model.configuration.candidateBudget = $0 })
+    }
+    private var reduceMotion: Binding<Bool> {
+        Binding(get: { model.configuration.reduceMotion }, set: { model.configuration.reduceMotion = $0 })
+    }
+}

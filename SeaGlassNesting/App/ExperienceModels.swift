@@ -1,0 +1,192 @@
+import Foundation
+
+struct MillimeterSize: Codable, Equatable, Hashable, Sendable {
+    var width: Double
+    var height: Double
+
+    static let coasterDefault = MillimeterSize(width: 90, height: 90)
+}
+
+struct NormalizedPoint: Codable, Equatable, Hashable, Sendable {
+    var x: Double
+    var y: Double
+}
+
+enum SeaGlassColorToken: String, Codable, CaseIterable, Sendable {
+    case aqua
+    case cobalt
+    case jade
+    case amber
+    case seafoam
+    case clear
+}
+
+struct RecognizedSeaGlass: Identifiable, Codable, Equatable, Hashable, Sendable {
+    let id: UUID
+    var label: String
+    var size: MillimeterSize
+    var outline: [NormalizedPoint]
+    var confidence: Double
+    var color: SeaGlassColorToken
+    var isIncluded: Bool
+
+    init(
+        id: UUID = UUID(),
+        label: String,
+        size: MillimeterSize,
+        outline: [NormalizedPoint],
+        confidence: Double,
+        color: SeaGlassColorToken,
+        isIncluded: Bool = true
+    ) {
+        self.id = id
+        self.label = label
+        self.size = size
+        self.outline = outline
+        self.confidence = confidence
+        self.color = color
+        self.isIncluded = isIncluded
+    }
+}
+
+struct RecognitionDraft: Equatable, Sendable {
+    var pieces: [RecognizedSeaGlass]
+    var measuredArea: MillimeterSize
+    var capturedAt: Date
+    var sourceDescription: String
+}
+
+struct PiecePlacement: Identifiable, Equatable, Sendable {
+    var id: UUID { pieceID }
+    let pieceID: UUID
+    var originX: Double
+    var originY: Double
+    var rotationDegrees: Double
+    /// When present, this is the exact solver-rotated polygon used for collision
+    /// checks. Keeping it with the placement prevents the result illustration
+    /// from drifting away from the geometry that was actually verified.
+    var layoutSize: MillimeterSize? = nil
+    var layoutOutline: [NormalizedPoint]? = nil
+}
+
+struct NestingSnapshot: Equatable, Sendable {
+    var sequence: Int
+    var candidateIndex: Int
+    var candidateLimit: Int
+    var progress: Double
+    var statusTitle: String
+    var statusDetail: String
+    var placements: [PiecePlacement]
+    var currentScore: Double
+
+    static func preparing(candidateLimit: Int) -> NestingSnapshot {
+        NestingSnapshot(
+            sequence: 0,
+            candidateIndex: 0,
+            candidateLimit: candidateLimit,
+            progress: 0,
+            statusTitle: "계산을 준비하고 있어요",
+            statusDetail: "바다유리 외곽선과 틀의 여백을 확인합니다.",
+            placements: [],
+            currentScore: 0
+        )
+    }
+}
+
+struct NestingRecommendation: Equatable, Sendable {
+    var placements: [PiecePlacement]
+    var exploredCandidates: Int
+    var fillRatio: Double
+    var elapsedSeconds: Double
+    var explanation: String
+    var isDemo: Bool
+}
+
+enum CandidateBudget: Int, Codable, CaseIterable, Identifiable, Sendable {
+    case quick = 800
+    case balanced = 2_400
+    case thorough = 8_000
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .quick: "빠르게"
+        case .balanced: "균형 있게"
+        case .thorough: "더 꼼꼼히"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .quick: "대기 줄이 길 때"
+        case .balanced: "일반 체험에 권장"
+        case .thorough: "시간이 여유로울 때"
+        }
+    }
+}
+
+struct ExperienceConfiguration: Codable, Equatable, Sendable {
+    var frameSize: MillimeterSize = .coasterDefault
+    var edgeMargin: Double = 3
+    var pieceGap: Double = 1.5
+    var allowsRotation = true
+    var candidateBudget: CandidateBudget = .balanced
+    var reduceMotion = false
+
+    static let `default` = ExperienceConfiguration()
+
+    private static let defaultsKey = "SeaGlassNesting.ExperienceConfiguration.v1"
+
+    static func load(from defaults: UserDefaults = .standard) -> ExperienceConfiguration {
+        guard
+            let data = defaults.data(forKey: defaultsKey),
+            let value = try? JSONDecoder().decode(ExperienceConfiguration.self, from: data)
+        else {
+            return .default
+        }
+        return value
+    }
+
+    func save(to defaults: UserDefaults = .standard) {
+        guard let data = try? JSONEncoder().encode(self) else { return }
+        defaults.set(data, forKey: Self.defaultsKey)
+    }
+}
+
+enum ExperienceStep: Equatable {
+    case welcome
+    case capture
+    case review
+    case solving
+    case result
+}
+
+enum ExperienceServiceError: LocalizedError {
+    case captureUnavailable
+    case lidarUnsupported
+    case trackingNotReady
+    case noStablePlane
+    case noContours
+    case noPieces
+    case calculationFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .captureUnavailable:
+            "카메라와 깊이 센서를 준비하지 못했습니다. 잠시 후 다시 시도해 주세요."
+        case .lidarUnsupported:
+            "이 기기에서는 LiDAR 깊이 측정을 사용할 수 없습니다. iPad Pro LiDAR 모델인지 확인해 주세요."
+        case .trackingNotReady:
+            "카메라 추적이 아직 안정되지 않았어요. iPad를 잠시 멈춘 뒤 다시 촬영해 주세요."
+        case .noStablePlane:
+            "측정 매트의 평면을 찾지 못했어요. 매트 전체가 보이도록 iPad를 평행하게 맞춰 주세요."
+        case .noContours:
+            "바다유리 윤곽을 찾지 못했어요. 무광 측정 매트 위에 서로 떨어뜨려 놓고 다시 촬영해 주세요."
+        case .noPieces:
+            "계산에 사용할 바다유리를 한 개 이상 선택해 주세요."
+        case .calculationFailed:
+            "추천 배치를 계산하지 못했습니다. 설정을 확인하고 다시 시도해 주세요."
+        }
+    }
+}

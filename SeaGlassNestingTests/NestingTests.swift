@@ -1,0 +1,37 @@
+import Foundation
+import XCTest
+@testable import SeaGlassNesting
+
+final class NestingTests: XCTestCase {
+    func testSolverPlacesTwoSquaresWithoutOverlap() async throws {
+        let square = Polygon2D(vertices: [
+            Vec2(x: 0, y: 0),
+            Vec2(x: 20, y: 0),
+            Vec2(x: 20, y: 20),
+            Vec2(x: 0, y: 20)
+        ])
+        let pieces = [
+            NestingPiece(id: UUID(), polygon: square),
+            NestingPiece(id: UUID(), polygon: square)
+        ]
+
+        let result = try await BeamSearchNestSolver().solve(
+            pieces: pieces,
+            container: RectangularContainer(width: 50, height: 25, edgeMargin: 2),
+            options: NestingOptions(
+                rotationStepDegrees: 90,
+                clearance: 1,
+                candidateBudget: 800,
+                beamWidth: 6
+            )
+        )
+
+        XCTAssertTrue(result.allPiecesPlaced)
+        XCTAssertEqual(result.placements.count, 2)
+        let first = result.placements[0].worldPolygon
+        let second = result.placements[1].worldPolygon
+        XCTAssertFalse(PolygonGeometry.interiorsOverlap(first, second))
+        XCTAssertGreaterThanOrEqual(PolygonGeometry.minimumDistance(between: first, and: second), 1 - 1e-7)
+    }
+}
+

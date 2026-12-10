@@ -1,0 +1,131 @@
+import Foundation
+
+@MainActor
+final class CoreNestingService: ExperienceNestingService {
+    let serviceName = "NFP·민코프스키 탐색기"
+    let isDemo = false
+
+    func solve(
+        pieces: [RecognizedSeaGlass],
+        configuration: ExperienceConfiguration,
+        onSnapshot: @escaping (NestingSnapshot) -> Void
+    ) async throws -> NestingRecommendation {
+        guard !pieces.isEmpty else { throw ExperienceServiceError.noPieces }
+
+        let nestingPieces = try pieces.map { piece in
+            let vertices = piece.outline.map {
+                Vec2(x: $0.x * piece.size.width, y: $0.y * piece.size.height)
+            }
+            let polygon = PolygonGeometry.cleaned(Polygon2D(vertices: vertices)).counterClockwise()
+            try polygon.validated()
+            return NestingPiece(id: piece.id, polygon: polygon)
+        }
+
+        let (rotationStep, beamWidth): (Int, Int) = {
+            guard configuration.allowsRotation else { return (360, 5) }
+            switch configuration.candidateBudget {
+            case .quick: return (90, 4)
+            case .balanced: return (45, 6)
+            case .thorough: return (30, 10)
+            }
+        }()
+        let options = NestingOptions(
+            rotationStepDegrees: rotationStep,
+            clearance: configuration.pieceGap,
+            candidateBudget: configuration.candidateBudget.rawValue,
+            beamWidth: beamWidth
+        )
+        let container = RectangularContainer(
+            width: configuration.frameSize.width,
+            height: configuration.frameSize.height,
+            edgeMargin: configuration.edgeMargin
+        )
+
+        let startedAt = Date()
+        var sequence = 0
+        let solver = BeamSearchNestSolver()
+        let result = try await solver.solve(
+            pieces: nestingPieces,
+            container: container,
+            options: options
+        ) { progress in
+            sequence += 1
+            let copy = Self.statusCopy(for: progress.fraction)
+            onSnapshot(
+                NestingSnapshot(
+                    sequence: sequence,
+                    candidateIndex: progress.evaluatedCandidates,
+                    candidateLimit: progress.candidateBudget,
+                    progress: progress.fraction,
+                    statusTitle: copy.title,
+                    statusDetail: copy.detail,
+                    placements: Self.displayPlacements(progress.bestPlacements, pieces: pieces),
+                    currentScore: Double(progress.bestPlacements.count) / Double(max(1, pieces.count))
+                )
+            )
+        }
+
+        let pieceArea = nestingPieces.reduce(0) { $0 + $1.polygon.area }
+        let usableWidth = max(1, configuration.frameSize.width - 2 * configuration.edgeMargin)
+        let usableHeight = max(1, configuration.frameSize.height - 2 * configuration.edgeMargin)
+        let placedIDs = Set(result.placements.map(\.pieceID))
+        let placedArea = nestingPieces
+            .filter { placedIDs.contains($0.id) }
+            .reduce(0) { $0 + $1.polygon.area }
+
+        let explanation: String
+        if result.allPiecesPlaced {
+            explanation = "선택한 바다유리를 모두 배치했습니다. 이 결과는 이산 회전과 정해진 후보 예산 안에서 찾은 추천안입니다."
+        } else {
+            explanation = "\(result.placements.count)/\(pieces.count)개를 충돌 없이 배치했습니다. 틀을 키우거나 바다유리 수를 줄여 보세요."
+        }
+
+        return NestingRecommendation(
+            placements: Self.displayPlacements(result.placements, pieces: pieces),
+            exploredCandidates: result.evaluatedCandidates,
+            fillRatio: min(1, placedArea / (usableWidth * usableHeight)),
+            elapsedSeconds: Date().timeIntervalSince(startedAt),
+            explanation: explanation + " 선택한 전체 윤곽 면적은 약 \(Int(pieceArea.rounded())) mm²입니다.",
+            isDemo: false
+        )
+    }
+
+    private static func displayPlacements(
+        _ placements: [SolverPlacement],
+        pieces: [RecognizedSeaGlass]
+    ) -> [PiecePlacement] {
+        placements.compactMap { placement in
+            guard pieces.contains(where: { $0.id == placement.pieceID }) else { return nil }
+            let localBounds = placement.polygon.bounds
+            let layoutSize = MillimeterSize(
+                width: max(0.001, localBounds.width),
+                height: max(0.001, localBounds.height)
+            )
+            let layoutOutline = placement.polygon.vertices.map {
+                NormalizedPoint(
+                    x: ($0.x - localBounds.min.x) / layoutSize.width,
+                    y: ($0.y - localBounds.min.y) / layoutSize.height
+                )
+            }
+            return PiecePlacement(
+                pieceID: placement.pieceID,
+                originX: placement.origin.x + localBounds.min.x,
+                originY: placement.origin.y + localBounds.min.y,
+                rotationDegrees: placement.rotationDegrees,
+                layoutSize: layoutSize,
+                layoutOutline: layoutOutline
+            )
+        }
+    }
+
+    private static func statusCopy(for progress: Double) -> (title: String, detail: String) {
+        switch progress {
+        case ..<0.25:
+            return ("NFP 충돌 영역을 만들고 있어요", "민코프스키 합으로 두 윤곽이 겹치는 상대 위치를 계산합니다.")
+        case ..<0.70:
+            return ("실제 배치 후보를 비교하고 있어요", "위치와 회전을 바꿔 가며 틀 밖·겹침·간격을 확인합니다.")
+        default:
+            return ("현재까지 가장 좋은 안을 검증해요", "직접 다각형 교차 검사로 마지막 안전 검사를 수행합니다.")
+        }
+    }
+}

@@ -1,0 +1,67 @@
+# Mac 없이 무서명 IPA 생성하기
+
+## 1. GitHub에 올리기
+
+`SeaGlassNesting-iPad` 폴더의 **내용물**을 새 GitHub 저장소의 루트에 올립니다. `.github`는 숨김 폴더지만 반드시 포함해야 합니다.
+
+저장소 루트에서 다음 항목이 바로 보여야 합니다.
+
+```text
+.github/
+Docs/
+FieldKit/
+SeaGlassNesting/
+SeaGlassNestingTests/
+scripts/
+project.yml
+README.md
+```
+
+## 2. 빌드 실행
+
+1. GitHub 저장소에서 **Actions** 탭을 엽니다.
+2. 왼쪽에서 **Build unsigned iPad IPA**를 선택합니다.
+3. **Run workflow**를 누릅니다.
+4. 보통 다음 순서로 진행됩니다.
+   - Xcode 버전 확인
+   - XcodeGen 설치 및 `.xcodeproj` 생성
+   - iPad Simulator에서 기하/NFP/솔버 XCTest 실행
+   - iPhoneOS SDK로 서명 없이 Release 앱 빌드
+   - `Payload/*.app`을 무서명 IPA로 패키징
+   - SHA-256 체크섬 생성
+
+## 3. 내려받기
+
+성공한 실행 화면 아래의 **Artifacts**에서 `SeaGlassNesting-unsigned-ipa`를 내려받습니다.
+
+압축에는 다음 두 파일이 있습니다.
+
+- `SeaGlassNesting-unsigned.ipa`
+- `SeaGlassNesting-unsigned.ipa.sha256`
+
+## 4. 서명할 때 확인할 값
+
+- 기본 Bundle ID: `kr.hs.songdo.SeaGlassNesting`
+- 최소 OS: iPadOS 17.0
+- 대상 기기: iPad 전용
+- 필요한 권한: 카메라
+- 필요한 하드웨어 검사: ARKit 및 런타임 `sceneDepth`
+- 별도 서버, 로그인, 네트워크 권한, 사진 보관 권한 없음
+
+서명 도구에서 Bundle ID를 바꾸는 경우 프로비저닝 프로파일과 동일하게 맞춥니다. 앱은 서명 인증서나 Team ID를 소스에 고정하지 않았습니다.
+
+## 5. 실패 시 보는 곳
+
+- `Generate Xcode project` 실패: `project.yml`이 저장소 루트에 있는지 확인합니다.
+- `Run unit tests` 실패: Actions 로그의 첫 번째 `error:` 줄과 실패한 XCTest 이름을 확인합니다.
+- `Build unsigned device app` 실패: 사용된 Xcode 버전과 iOS SDK 버전을 로그에서 확인합니다.
+- IPA가 없다는 오류: `Release-iphoneos` 아래 `.app` 생성 로그를 확인합니다.
+- 설치 후 LiDAR 오류: 실제 기기가 `ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)`를 지원하는지 확인합니다.
+
+## 6. 첫 실기기 점검
+
+1. 카메라 권한을 허용합니다.
+2. 무광 측정 매트 전체를 비추고 수평면이 잡힐 때까지 2-3초 기다립니다.
+3. 규격 시험편으로 측정값을 10회씩 확인합니다.
+4. 윤곽이 실제보다 작게 잡히면 조명 각도와 배경 대비를 먼저 조정합니다.
+5. 반복 오차보다 큰 값을 앱의 `틀 가장자리 여백`과 `바다유리 사이 간격`에 설정합니다.
