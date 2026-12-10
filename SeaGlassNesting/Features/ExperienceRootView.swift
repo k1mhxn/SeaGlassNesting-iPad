@@ -475,45 +475,45 @@ private struct SettingsScreen: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    Stepper(value: width, in: 50...200, step: 5) {
-                        LabeledContent("가로", value: "\(Int(model.configuration.frameSize.width)) mm")
-                    }
-                    Stepper(value: height, in: 50...200, step: 5) {
-                        LabeledContent("세로", value: "\(Int(model.configuration.frameSize.height)) mm")
-                    }
-                    Stepper(value: edgeMargin, in: 0...12, step: 0.5) {
-                        LabeledContent("틀 가장자리 여백", value: "\(model.configuration.edgeMargin, specifier: "%.1f") mm")
-                    }
-                    Stepper(value: pieceGap, in: 0...8, step: 0.5) {
-                        LabeledContent("바다유리 사이 간격", value: "\(model.configuration.pieceGap, specifier: "%.1f") mm")
-                    }
-                } header: {
-                    Text("티코스터 틀")
+                Text("티코스터 틀")
+                    .font(.headline)
+
+                Stepper(value: width, in: 50.0...200.0, step: 5.0) {
+                    Text("가로: \(Int(model.configuration.frameSize.width)) mm")
+                }
+                Stepper(value: height, in: 50.0...200.0, step: 5.0) {
+                    Text("세로: \(Int(model.configuration.frameSize.height)) mm")
+                }
+                Stepper(value: edgeMargin, in: 0.0...12.0, step: 0.5) {
+                    Text("틀 가장자리 여백: \(model.configuration.edgeMargin, specifier: "%.1f") mm")
+                }
+                Stepper(value: pieceGap, in: 0.0...8.0, step: 0.5) {
+                    Text("바다유리 사이 간격: \(model.configuration.pieceGap, specifier: "%.1f") mm")
                 }
 
-                Section {
-                    Toggle("회전 허용", isOn: allowsRotation)
-                    Picker("후보 탐색량", selection: candidateBudget) {
-                        ForEach(CandidateBudget.allCases) { budget in
-                            Text("\(budget.title) · \(budget.rawValue.formatted())개").tag(budget)
-                        }
-                    }
-                    Toggle("동작 줄이기", isOn: reduceMotion)
-                } header: {
-                    Text("탐색")
-                }
+                Divider()
 
-                Section {
-                    Text("LiDAR는 측정 매트의 평면과 실제 단위를 복원하고, RGB 영상은 바다유리의 정밀 윤곽을 찾습니다. 행사 전 규격 시험편으로 오차를 확인해 여백을 조정하세요.")
-                } header: {
-                    Text("측정 안내")
-                }
+                Text("탐색")
+                    .font(.headline)
 
-                Section {
-                    Button("기본값으로 되돌리기", role: .destructive) {
-                        model.configuration = .default
+                Toggle("회전 허용", isOn: allowsRotation)
+                Picker("후보 탐색량", selection: candidateBudget) {
+                    ForEach(CandidateBudget.allCases) { budget in
+                        Text("\(budget.title) · \(budget.rawValue.formatted())개").tag(budget)
                     }
+                }
+                Toggle("동작 줄이기", isOn: reduceMotion)
+
+                Divider()
+
+                Text("측정 안내")
+                    .font(.headline)
+                Text("LiDAR는 측정 매트의 평면과 실제 단위를 복원하고, RGB 영상은 바다유리의 정밀 윤곽을 찾습니다. 행사 전 규격 시험편으로 오차를 확인해 여백을 조정하세요.")
+
+                Divider()
+
+                Button("기본값으로 되돌리기", role: .destructive) {
+                    model.configuration = .default
                 }
             }
             .navigationTitle("운영 설정")
