@@ -27,11 +27,13 @@ final class NestingTests: XCTestCase {
         )
 
         XCTAssertTrue(result.allPiecesPlaced)
-        XCTAssertEqual(result.placements.count, 2)
+        guard result.placements.count == 2 else {
+            XCTFail("Expected two placements, received \(result.placements.count).")
+            return
+        }
         let first = result.placements[0].worldPolygon
         let second = result.placements[1].worldPolygon
         XCTAssertFalse(PolygonGeometry.interiorsOverlap(first, second))
         XCTAssertGreaterThanOrEqual(PolygonGeometry.minimumDistance(between: first, and: second), 1 - 1e-7)
     }
 }
-

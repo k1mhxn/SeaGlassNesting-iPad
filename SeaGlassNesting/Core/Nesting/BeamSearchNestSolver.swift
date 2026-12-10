@@ -142,12 +142,38 @@ public struct BeamSearchNestSolver: Sendable {
 
     private func variants(for piece: NestingPiece, stepDegrees: Int) -> [Variant] {
         let angles = stride(from: 0, to: 360, by: max(1, stepDegrees))
-        return angles.map { degrees in
+        var unique: [Variant] = []
+
+        for degrees in angles {
             let radians = Double(degrees) * .pi / 180
             let rotated = piece.polygon
                 .rotated(by: radians, around: piece.polygon.centroid)
                 .normalizedToBoundsOrigin()
-            return Variant(polygon: rotated, rotationDegrees: Double(degrees))
+
+            // Symmetric pieces can produce identical polygons at several angles.
+            // Keeping every duplicate crowds useful positions out of a small beam.
+            guard !unique.contains(where: {
+                polygonsAreEquivalent($0.polygon, rotated)
+            }) else { continue }
+
+            unique.append(
+                Variant(polygon: rotated, rotationDegrees: Double(degrees))
+            )
+        }
+
+        return unique
+    }
+
+    private func polygonsAreEquivalent(
+        _ first: Polygon2D,
+        _ second: Polygon2D,
+        epsilon: Double = 1e-7
+    ) -> Bool {
+        guard first.vertices.count == second.vertices.count else { return false }
+        return first.vertices.allSatisfy { firstVertex in
+            second.vertices.contains {
+                firstVertex.almostEquals($0, epsilon: epsilon)
+            }
         }
     }
 
