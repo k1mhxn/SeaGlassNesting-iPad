@@ -1,0 +1,87 @@
+name: Build unsigned iPad IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "SeaGlassNesting/**"
+      - "SeaGlassNestingTests/**"
+      - "project.yml"
+      - ".github/workflows/build-unsigned-ipa.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec project.yml
+
+      - name: Run unit tests on an iPad simulator
+        run: |
+          set -euo pipefail
+          SIMULATOR_ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; data=json.load(sys.stdin); ids=[d["udid"] for devices in data["devices"].values() for d in devices if d.get("isAvailable") and "iPad" in d.get("name","")]; print(ids[0] if ids else "")')
+          if [[ -z "$SIMULATOR_ID" ]]; then
+            echo "No iPad simulator is installed; compiling tests without running them."
+            xcodebuild \
+              -project SeaGlassNesting.xcodeproj \
+              -scheme SeaGlassNesting \
+              -configuration Debug \
+              -sdk iphonesimulator \
+              -destination 'generic/platform=iOS Simulator' \
+              -derivedDataPath build/SimulatorDerivedData \
+              CODE_SIGNING_ALLOWED=NO \
+              build-for-testing
+          else
+            xcodebuild \
+              -project SeaGlassNesting.xcodeproj \
+              -scheme SeaGlassNesting \
+              -configuration Debug \
+              -sdk iphonesimulator \
+              -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+              -derivedDataPath build/SimulatorDerivedData \
+              CODE_SIGNING_ALLOWED=NO \
+              test
+          fi
+
+      - name: Build unsigned device app
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project SeaGlassNesting.xcodeproj \
+            -scheme SeaGlassNesting \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DeviceDerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY='' \
+            build
+
+      - name: Package unsigned IPA
+        run: bash scripts/package-unsigned.sh
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SeaGlassNesting-unsigned-ipa
+          path: |
+            build/SeaGlassNesting-unsigned.ipa
+            build/SeaGlassNesting-unsigned.ipa.sha256
+          if-no-files-found: error
+          retention-days: 30
