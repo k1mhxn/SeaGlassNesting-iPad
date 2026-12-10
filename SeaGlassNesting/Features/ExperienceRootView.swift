@@ -475,7 +475,7 @@ private struct SettingsScreen: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("티코스터 틀") {
+                Section {
                     Stepper(value: width, in: 50...200, step: 5) {
                         LabeledContent("가로", value: "\(Int(model.configuration.frameSize.width)) mm")
                     }
@@ -488,9 +488,11 @@ private struct SettingsScreen: View {
                     Stepper(value: pieceGap, in: 0...8, step: 0.5) {
                         LabeledContent("바다유리 사이 간격", value: "\(model.configuration.pieceGap, specifier: "%.1f") mm")
                     }
+                } header: {
+                    Text("티코스터 틀")
                 }
 
-                Section("탐색") {
+                Section {
                     Toggle("회전 허용", isOn: allowsRotation)
                     Picker("후보 탐색량", selection: candidateBudget) {
                         ForEach(CandidateBudget.allCases) { budget in
@@ -498,10 +500,14 @@ private struct SettingsScreen: View {
                         }
                     }
                     Toggle("동작 줄이기", isOn: reduceMotion)
+                } header: {
+                    Text("탐색")
                 }
 
-                Section("측정 안내") {
+                Section {
                     Text("LiDAR는 측정 매트의 평면과 실제 단위를 복원하고, RGB 영상은 바다유리의 정밀 윤곽을 찾습니다. 행사 전 규격 시험편으로 오차를 확인해 여백을 조정하세요.")
+                } header: {
+                    Text("측정 안내")
                 }
 
                 Section {
