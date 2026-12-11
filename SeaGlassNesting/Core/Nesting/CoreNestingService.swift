@@ -11,6 +11,12 @@ final class CoreNestingService: ExperienceNestingService {
         onSnapshot: @escaping (NestingSnapshot) -> Void
     ) async throws -> NestingRecommendation {
         guard !pieces.isEmpty else { throw ExperienceServiceError.noPieces }
+        guard pieces.count == configuration.expectedPieceCount else {
+            throw ExperienceServiceError.pieceCountMismatch(
+                expected: configuration.expectedPieceCount,
+                actual: pieces.count
+            )
+        }
 
         let nestingPieces = try pieces.map { piece in
             let vertices = piece.outline.map {
@@ -65,25 +71,22 @@ final class CoreNestingService: ExperienceNestingService {
             )
         }
 
+        guard result.allPiecesPlaced, result.placements.count == pieces.count else {
+            throw ExperienceServiceError.notAllPiecesFit(
+                expected: pieces.count,
+                placed: result.placements.count
+            )
+        }
+
         let pieceArea = nestingPieces.reduce(0) { $0 + $1.polygon.area }
         let usableWidth = max(1, configuration.frameSize.width - 2 * configuration.edgeMargin)
         let usableHeight = max(1, configuration.frameSize.height - 2 * configuration.edgeMargin)
-        let placedIDs = Set(result.placements.map(\.pieceID))
-        let placedArea = nestingPieces
-            .filter { placedIDs.contains($0.id) }
-            .reduce(0) { $0 + $1.polygon.area }
-
-        let explanation: String
-        if result.allPiecesPlaced {
-            explanation = "선택한 바다유리를 모두 배치했습니다. 이 결과는 이산 회전과 정해진 후보 예산 안에서 찾은 추천안입니다."
-        } else {
-            explanation = "\(result.placements.count)/\(pieces.count)개를 충돌 없이 배치했습니다. 틀을 키우거나 바다유리 수를 줄여 보세요."
-        }
+        let explanation = "선택한 바다유리 \(pieces.count)개를 모두 사용했습니다. NFP와 민코프스키 합으로 충돌을 검사했으며, 이산 회전과 정해진 후보 예산 안에서 찾은 추천안입니다."
 
         return NestingRecommendation(
             placements: Self.displayPlacements(result.placements, pieces: pieces),
             exploredCandidates: result.evaluatedCandidates,
-            fillRatio: min(1, placedArea / (usableWidth * usableHeight)),
+            fillRatio: min(1, pieceArea / (usableWidth * usableHeight)),
             elapsedSeconds: Date().timeIntervalSince(startedAt),
             explanation: explanation + " 선택한 전체 윤곽 면적은 약 \(Int(pieceArea.rounded())) mm²입니다.",
             isDemo: false

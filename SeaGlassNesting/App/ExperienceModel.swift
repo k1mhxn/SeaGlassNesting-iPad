@@ -33,6 +33,20 @@ final class ExperienceModel: ObservableObject {
         recognitionDraft?.pieces.filter(\.isIncluded) ?? []
     }
 
+    var hasExpectedPieceCount: Bool {
+        includedPieces.count == configuration.expectedPieceCount
+    }
+
+    var pieceCountValidationMessage: String? {
+        let expected = configuration.expectedPieceCount
+        let actual = includedPieces.count
+        guard actual != expected else { return nil }
+        if actual < expected {
+            return "설정한 \(expected)개보다 \(expected - actual)개 부족합니다. 바다유리를 다시 펼쳐 촬영해 주세요."
+        }
+        return "설정한 \(expected)개보다 \(actual - expected)개 많습니다. 잘못 인식된 윤곽만 눌러 제외해 주세요."
+    }
+
     var isDemo: Bool {
         captureService.isDemo || nestingService.isDemo
     }
@@ -88,6 +102,13 @@ final class ExperienceModel: ObservableObject {
     func startSolving() {
         guard !includedPieces.isEmpty else {
             errorMessage = ExperienceServiceError.noPieces.localizedDescription
+            return
+        }
+        guard hasExpectedPieceCount else {
+            errorMessage = ExperienceServiceError.pieceCountMismatch(
+                expected: configuration.expectedPieceCount,
+                actual: includedPieces.count
+            ).localizedDescription
             return
         }
 

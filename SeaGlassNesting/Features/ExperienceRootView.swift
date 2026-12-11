@@ -74,6 +74,13 @@ private struct WelcomeScreen: View {
                     .foregroundStyle(SeaGlassTheme.mutedInk)
                     .fixedSize(horizontal: false, vertical: true)
 
+                Label(
+                    "현재 설정: 바다유리 \(model.configuration.expectedPieceCount)개를 모두 사용",
+                    systemImage: "checklist.checked"
+                )
+                .font(.headline.weight(.bold))
+                .foregroundStyle(SeaGlassTheme.oceanDark)
+
                 HStack(spacing: 14) {
                     Button {
                         model.beginExperience()
@@ -148,7 +155,7 @@ private struct CaptureScreen: View {
             ScreenHeader(
                 eyebrow: "1 · 펼쳐서 촬영",
                 title: "바다유리를 서로 떨어뜨려 놓아 주세요",
-                detail: "점선 안에 10개 이하로 놓고, iPad와 측정 매트가 평행하도록 잠시 멈춰 주세요.",
+                detail: "설정한 \(model.configuration.expectedPieceCount)개를 점선 안에 서로 떨어뜨려 놓고, iPad와 측정 매트가 평행하도록 잠시 멈춰 주세요.",
                 onBack: model.startOver
             )
 
@@ -257,6 +264,7 @@ private struct ReviewScreen: View {
                 VStack(alignment: .leading, spacing: 16) {
                     Text("측정 요약")
                         .font(.title2.weight(.black))
+                    MetricChip(icon: "number.circle", title: "설정한 개수", value: "\(model.configuration.expectedPieceCount)개")
                     MetricChip(icon: "square.on.square", title: "찾은 조각", value: "\(model.recognitionDraft?.pieces.count ?? 0)개")
                     MetricChip(icon: "checkmark.circle", title: "계산에 포함", value: "\(model.includedPieces.count)개")
                     MetricChip(
@@ -265,16 +273,28 @@ private struct ReviewScreen: View {
                         value: "\(Int(model.configuration.frameSize.width)) × \(Int(model.configuration.frameSize.height)) mm"
                     )
                     Divider()
-                    Text("윤곽이 이상한 조각은 눌러서 제외하고 다시 촬영할 수 있어요.")
-                        .font(.body)
+                    if let message = model.pieceCountValidationMessage {
+                        Label(message, systemImage: "exclamationmark.triangle.fill")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(SeaGlassTheme.warning)
+                    } else {
+                        Label(
+                            "\(model.configuration.expectedPieceCount)개가 모두 선택되었습니다.",
+                            systemImage: "checkmark.seal.fill"
+                        )
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(SeaGlassTheme.oceanDark)
+                    }
+                    Text("잘못 인식된 윤곽만 눌러 제외할 수 있으며, 설정한 개수와 정확히 같을 때만 계산합니다.")
+                        .font(.footnote)
                         .foregroundStyle(SeaGlassTheme.mutedInk)
                     Spacer()
                     Button(action: model.startSolving) {
-                        Label("추천 배치 계산", systemImage: "sparkles")
+                        Label("\(model.configuration.expectedPieceCount)개 모두 배치 계산", systemImage: "sparkles")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(PrimaryActionButtonStyle())
-                    .disabled(model.includedPieces.isEmpty)
+                    .disabled(!model.hasExpectedPieceCount)
                     Button(action: model.retake) {
                         Label("다시 촬영", systemImage: "camera.rotate")
                             .frame(maxWidth: .infinity)
@@ -387,7 +407,7 @@ private struct ResultScreen: View {
         VStack(spacing: 18) {
             ScreenHeader(
                 eyebrow: "4 · 결과",
-                title: "탐색한 후보 중 추천 배치",
+                title: "모든 \(model.configuration.expectedPieceCount)개를 사용한 추천 배치",
                 detail: recommendation?.explanation ?? "추천 배치를 준비했습니다."
             )
 
@@ -475,6 +495,18 @@ private struct SettingsScreen: View {
     var body: some View {
         NavigationStack {
             Form {
+                Text("체험 조건")
+                    .font(.headline)
+
+                Stepper(value: expectedPieceCount, in: 1...20) {
+                    Text("사용할 바다유리: \(model.configuration.expectedPieceCount)개")
+                }
+                Text("촬영 후 이 개수와 정확히 일치해야 계산하며, 추천 배치에는 모든 조각을 사용합니다.")
+                    .font(.footnote)
+                    .foregroundStyle(SeaGlassTheme.mutedInk)
+
+                Divider()
+
                 Text("티코스터 틀")
                     .font(.headline)
 
@@ -525,6 +557,12 @@ private struct SettingsScreen: View {
         }
     }
 
+    private var expectedPieceCount: Binding<Int> {
+        Binding(
+            get: { model.configuration.expectedPieceCount },
+            set: { model.configuration.expectedPieceCount = min(20, max(1, $0)) }
+        )
+    }
     private var width: Binding<Double> {
         Binding(get: { model.configuration.frameSize.width }, set: { model.configuration.frameSize.width = $0 })
     }

@@ -31,7 +31,7 @@ public struct BeamSearchNestSolver: Sendable {
 
         orderLoop: for order in orders {
             var states = [SearchState.empty]
-            for pieceIndex in order {
+            pieceLoop: for pieceIndex in order {
                 try Task.checkCancellation()
                 var expanded: [SearchState] = []
                 let variants = variants(for: pieces[pieceIndex], stepDegrees: options.rotationStepDegrees)
@@ -82,9 +82,12 @@ public struct BeamSearchNestSolver: Sendable {
 
                 if evaluated >= options.candidateBudget { break orderLoop }
 
-                // Keeping the current state permits a later, smaller piece to fit
-                // even when this particular piece does not.
-                expanded.append(contentsOf: states)
+                // A state advances only after the current piece is placed. This
+                // deliberately forbids the search from skipping a selected piece
+                // merely to fit a later, smaller one.
+                guard !expanded.isEmpty else {
+                    break pieceLoop
+                }
                 states = Array(
                     expanded
                         .sorted { $0.isBetter(than: $1, container: container) }
@@ -137,7 +140,11 @@ public struct BeamSearchNestSolver: Sendable {
             let second = max(pieces[$1].polygon.bounds.width, pieces[$1].polygon.bounds.height)
             return first == second ? $0 < $1 : first > second
         }
-        return [byArea, byLongestSide, indices]
+        var seen = Set<String>()
+        return [byArea, byLongestSide, indices].filter { order in
+            let key = order.map { String($0) }.joined(separator: ",")
+            return seen.insert(key).inserted
+        }
     }
 
     private func variants(for piece: NestingPiece, stepDegrees: Int) -> [Variant] {

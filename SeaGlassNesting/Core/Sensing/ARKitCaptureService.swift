@@ -71,7 +71,7 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
             interfaceOrientation: orientation,
             viewportSize: viewportSize,
             depthQuality: quality,
-            maximumPieceCount: 10
+            maximumPieceCount: min(20, configuration.expectedPieceCount + 4)
         )
         pause()
         return draft
@@ -323,7 +323,7 @@ private struct VisionSeaGlassAnalyzer {
             pieces: pieces,
             measuredArea: MillimeterSize(width: 240, height: 180),
             capturedAt: Date(),
-            sourceDescription: "LiDAR 평면 투영 · 깊이 품질 \(Int((depthQuality * 100).rounded()))% · RGB 윤곽"
+            sourceDescription: "목표 \(configuration.expectedPieceCount)개 · LiDAR 평면 투영 · 깊이 품질 \(Int((depthQuality * 100).rounded()))% · RGB 윤곽"
         )
     }
 }

@@ -43,20 +43,30 @@ final class DemoCaptureService: ExperienceCaptureService {
             NormalizedPoint(x: 0.03, y: 0.63)
         ]
 
-        let pieces = [
-            RecognizedSeaGlass(label: "바다유리 1", size: .init(width: 25, height: 20), outline: sharedOutline, confidence: 0.97, color: .aqua),
-            RecognizedSeaGlass(label: "바다유리 2", size: .init(width: 22, height: 27), outline: sharedOutline.rotated(by: 2), confidence: 0.94, color: .cobalt),
-            RecognizedSeaGlass(label: "바다유리 3", size: .init(width: 27, height: 19), outline: sharedOutline.rotated(by: 4), confidence: 0.96, color: .jade),
-            RecognizedSeaGlass(label: "바다유리 4", size: .init(width: 19, height: 22), outline: sharedOutline.rotated(by: 1), confidence: 0.91, color: .amber),
-            RecognizedSeaGlass(label: "바다유리 5", size: .init(width: 24, height: 24), outline: sharedOutline.rotated(by: 3), confidence: 0.93, color: .seafoam),
-            RecognizedSeaGlass(label: "바다유리 6", size: .init(width: 18, height: 25), outline: sharedOutline.rotated(by: 5), confidence: 0.89, color: .clear)
+        let sizes = [
+            MillimeterSize(width: 25, height: 20),
+            MillimeterSize(width: 22, height: 27),
+            MillimeterSize(width: 27, height: 19),
+            MillimeterSize(width: 19, height: 22),
+            MillimeterSize(width: 24, height: 24),
+            MillimeterSize(width: 18, height: 25)
         ]
+        let colors = SeaGlassColorToken.allCases
+        let pieces = (0..<configuration.expectedPieceCount).map { index in
+            RecognizedSeaGlass(
+                label: "바다유리 \(index + 1)",
+                size: sizes[index % sizes.count],
+                outline: sharedOutline.rotated(by: index % sharedOutline.count),
+                confidence: max(0.82, 0.97 - Double(index % 6) * 0.016),
+                color: colors[index % colors.count]
+            )
+        }
 
         return RecognitionDraft(
             pieces: pieces,
             measuredArea: MillimeterSize(width: 240, height: 180),
             capturedAt: Date(),
-            sourceDescription: "센서 연결 전 체험 흐름을 확인하는 데모 데이터"
+            sourceDescription: "설정한 \(configuration.expectedPieceCount)개를 사용하는 데모 데이터"
         )
     }
 }
