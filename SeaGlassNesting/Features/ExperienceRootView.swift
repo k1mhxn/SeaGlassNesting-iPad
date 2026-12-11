@@ -268,9 +268,9 @@ private struct ReviewScreen: View {
                     MetricChip(icon: "square.on.square", title: "찾은 조각", value: "\(model.recognitionDraft?.pieces.count ?? 0)개")
                     MetricChip(icon: "checkmark.circle", title: "계산에 포함", value: "\(model.includedPieces.count)개")
                     MetricChip(
-                        icon: "square.dashed",
-                        title: "티코스터 틀",
-                        value: "\(Int(model.configuration.frameSize.width)) × \(Int(model.configuration.frameSize.height)) mm"
+                        icon: "circle.dashed",
+                        title: "원형 티코스터",
+                        value: "지름 \(Int(min(model.configuration.frameSize.width, model.configuration.frameSize.height))) mm"
                     )
                     Divider()
                     if let message = model.pieceCountValidationMessage {
@@ -345,7 +345,9 @@ private struct SolvingScreen: View {
     @ObservedObject var model: ExperienceModel
 
     var body: some View {
-        let snapshot = model.currentSnapshot ?? .preparing(candidateLimit: model.configuration.candidateBudget.rawValue)
+        let snapshot = model.currentSnapshot ?? .preparing(
+            candidateLimit: model.configuration.candidateBudget.evaluationLimit(for: model.includedPieces.count)
+        )
 
         VStack(spacing: 18) {
             ScreenHeader(
@@ -507,14 +509,11 @@ private struct SettingsScreen: View {
 
                 Divider()
 
-                Text("티코스터 틀")
+                Text("원형 티코스터")
                     .font(.headline)
 
-                Stepper(value: width, in: 50.0...200.0, step: 5.0) {
-                    Text("가로: \(Int(model.configuration.frameSize.width)) mm")
-                }
-                Stepper(value: height, in: 50.0...200.0, step: 5.0) {
-                    Text("세로: \(Int(model.configuration.frameSize.height)) mm")
+                Stepper(value: diameter, in: 50.0...200.0, step: 5.0) {
+                    Text("지름: \(Int(min(model.configuration.frameSize.width, model.configuration.frameSize.height))) mm")
                 }
                 Stepper(value: edgeMargin, in: 0.0...12.0, step: 0.5) {
                     Text("틀 가장자리 여백: \(model.configuration.edgeMargin, specifier: "%.1f") mm")
@@ -531,7 +530,7 @@ private struct SettingsScreen: View {
                 Toggle("회전 허용", isOn: allowsRotation)
                 Picker("후보 탐색량", selection: candidateBudget) {
                     ForEach(CandidateBudget.allCases) { budget in
-                        Text("\(budget.title) · \(budget.rawValue.formatted())개").tag(budget)
+                        Text("\(budget.title) · 최대 \(budget.evaluationLimit(for: model.configuration.expectedPieceCount).formatted())개").tag(budget)
                     }
                 }
                 Toggle("동작 줄이기", isOn: reduceMotion)
@@ -563,11 +562,13 @@ private struct SettingsScreen: View {
             set: { model.configuration.expectedPieceCount = min(20, max(1, $0)) }
         )
     }
-    private var width: Binding<Double> {
-        Binding(get: { model.configuration.frameSize.width }, set: { model.configuration.frameSize.width = $0 })
-    }
-    private var height: Binding<Double> {
-        Binding(get: { model.configuration.frameSize.height }, set: { model.configuration.frameSize.height = $0 })
+    private var diameter: Binding<Double> {
+        Binding(
+            get: { min(model.configuration.frameSize.width, model.configuration.frameSize.height) },
+            set: {
+                model.configuration.frameSize = MillimeterSize(width: $0, height: $0)
+            }
+        )
     }
     private var edgeMargin: Binding<Double> {
         Binding(get: { model.configuration.edgeMargin }, set: { model.configuration.edgeMargin = $0 })

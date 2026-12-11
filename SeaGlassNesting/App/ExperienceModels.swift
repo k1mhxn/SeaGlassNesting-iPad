@@ -124,6 +124,21 @@ enum CandidateBudget: Int, Codable, CaseIterable, Identifiable, Sendable {
         case .thorough: "시간이 여유로울 때"
         }
     }
+
+    /// The raw value is kept stable for backward-compatible settings decoding.
+    /// Real search work scales with the number of selected pieces so the solver
+    /// is not accidentally tuned only for a four-piece demonstration.
+    func evaluationLimit(for pieceCount: Int) -> Int {
+        let count = max(1, pieceCount)
+        switch self {
+        case .quick:
+            return max(6_000, count * 1_500)
+        case .balanced:
+            return max(20_000, count * 4_000)
+        case .thorough:
+            return max(60_000, count * 9_000)
+        }
+    }
 }
 
 struct ExperienceConfiguration: Codable, Equatable, Sendable {
@@ -232,7 +247,7 @@ enum ExperienceServiceError: LocalizedError {
         case let .pieceCountMismatch(expected, actual):
             "운영 설정은 바다유리 \(expected)개입니다. 현재 계산에 포함된 조각은 \(actual)개예요. 정확히 \(expected)개를 선택하거나 다시 촬영해 주세요."
         case let .notAllPiecesFit(expected, placed):
-            "바다유리 \(expected)개를 모두 배치할 수 있는 안을 찾지 못했습니다(현재 최고 \(placed)개). 틀을 키우거나 간격을 줄이고, 회전 허용 또는 ‘더 꼼꼼히’를 선택한 뒤 다시 계산해 주세요."
+            "바다유리 \(expected)개를 원형 티코스터 안에 모두 배치할 수 있는 안을 찾지 못했습니다(현재 최고 \(placed)개). 티코스터 지름이나 조각 사이 간격을 확인하고, 회전 허용 또는 ‘더 꼼꼼히’를 선택한 뒤 다시 계산해 주세요."
         case .calculationFailed:
             "추천 배치를 계산하지 못했습니다. 설정을 확인하고 다시 시도해 주세요."
         }

@@ -87,7 +87,7 @@ final class DemoNestingService: ExperienceNestingService {
         let frame = configuration.frameSize
         let margin = configuration.edgeMargin
         let snapshotCount = configuration.reduceMotion ? 7 : 18
-        let candidateLimit = configuration.candidateBudget.rawValue
+        let candidateLimit = configuration.candidateBudget.evaluationLimit(for: pieces.count)
         let targets = targetPlacements(for: pieces, frame: frame, margin: margin, allowsRotation: configuration.allowsRotation)
 
         for sequence in 1...snapshotCount {
@@ -121,7 +121,8 @@ final class DemoNestingService: ExperienceNestingService {
         let pieceArea = pieces.reduce(0.0) { partial, piece in
             partial + piece.size.width * piece.size.height * 0.72
         }
-        let usableArea = max(1, (frame.width - margin * 2) * (frame.height - margin * 2))
+        let usableRadius = max(0.001, min(frame.width, frame.height) / 2 - margin)
+        let usableArea = Double.pi * usableRadius * usableRadius
 
         return NestingRecommendation(
             placements: targets,

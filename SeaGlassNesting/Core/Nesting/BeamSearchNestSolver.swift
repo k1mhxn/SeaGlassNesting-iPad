@@ -11,7 +11,7 @@ public struct BeamSearchNestSolver: Sendable {
 
     public func solve(
         pieces inputPieces: [NestingPiece],
-        container: RectangularContainer,
+        container: NestingContainer,
         options: NestingOptions,
         onProgress: @escaping @MainActor (SolverProgress) async -> Void = { _ in }
     ) async throws -> SolverResult {
@@ -187,7 +187,7 @@ public struct BeamSearchNestSolver: Sendable {
     private func candidateOrigins(
         for variant: Variant,
         state: SearchState,
-        container: RectangularContainer,
+        container: NestingContainer,
         clearance: Double
     ) throws -> [Vec2] {
         let bounds = variant.polygon.bounds
@@ -197,14 +197,19 @@ public struct BeamSearchNestSolver: Sendable {
         let maxY = container.height - container.edgeMargin - bounds.max.y
         guard minX <= maxX, minY <= maxY else { return [] }
 
+        // Starting near the centre is important for a circular coaster: a
+        // bottom-left-only seed quickly produces a long row that cannot accept
+        // later pieces even though a compact cluster would fit easily.
         var values = [
+            container.center - variant.polygon.centroid,
+            Vec2(x: (minX + maxX) / 2, y: (minY + maxY) / 2),
             Vec2(x: minX, y: minY),
             Vec2(x: maxX, y: minY),
             Vec2(x: minX, y: maxY),
-            Vec2(x: maxX, y: maxY),
-            Vec2(x: (minX + maxX) / 2, y: (minY + maxY) / 2)
+            Vec2(x: maxX, y: maxY)
         ]
 
+        var configurationObstacles: [(origin: Vec2, nfp: NoFitPolygon)] = []
         for placed in state.placements {
             let nfp = try NoFitPolygon.build(fixed: placed.polygon, moving: variant.polygon)
             for contact in nfp.candidateVertices(clearance: clearance) {
@@ -212,9 +217,20 @@ public struct BeamSearchNestSolver: Sendable {
                 values.append(placed.origin + Vec2(x: contact.x, y: 0))
                 values.append(placed.origin + Vec2(x: 0, y: contact.y))
             }
+
+            let clearanceCells = nfp.cells.map { cell in
+                guard clearance > 0 else { return cell }
+                return PolygonGeometry.offsetConvex(cell, by: clearance) ?? cell
+            }
+            configurationObstacles.append(
+                (origin: placed.origin, nfp: NoFitPolygon(cells: clearanceCells))
+            )
         }
 
-        let spacing = max(4.0, min(bounds.width, bounds.height) * 0.45)
+        // The grid is a safety net for gaps that are not represented by an NFP
+        // vertex. NFP contact vertices remain the primary dense-packing
+        // candidates, and every accepted position is checked again below.
+        let spacing = max(2.5, min(bounds.width, bounds.height) * 0.30)
         var y = minY
         while y <= maxY + 1e-7 {
             var x = minX
@@ -226,35 +242,68 @@ public struct BeamSearchNestSolver: Sendable {
         }
 
         var seen = Set<QuantizedPoint>()
+        let originLimit = state.placements.count < 2 ? 18 : 32
         return Array(values
             .filter { $0.x >= minX - 1e-7 && $0.x <= maxX + 1e-7 && $0.y >= minY - 1e-7 && $0.y <= maxY + 1e-7 }
             .filter { seen.insert(QuantizedPoint($0)).inserted }
+            .filter { origin in
+                container.contains(variant.polygon.translated(by: origin))
+                    && configurationObstacles.allSatisfy { obstacle in
+                        !obstacle.nfp.contains(
+                            relativeTranslation: origin - obstacle.origin,
+                            includingBoundary: false
+                        )
+                    }
+            }
             .sorted {
-                let first = $0.y * container.width + $0.x
-                let second = $1.y * container.width + $1.x
-                if first != second { return first < second }
+                let first = compactnessScore(
+                    adding: variant.polygon.translated(by: $0),
+                    to: state,
+                    container: container
+                )
+                let second = compactnessScore(
+                    adding: variant.polygon.translated(by: $1),
+                    to: state,
+                    container: container
+                )
+                if first.isBetter(than: second, shape: container.shape) { return true }
+                if second.isBetter(than: first, shape: container.shape) { return false }
                 if $0.x != $1.x { return $0.x < $1.x }
                 return $0.y < $1.y
             }
-            .prefix(6))
+            .prefix(originLimit))
+    }
+
+    private func compactnessScore(
+        adding polygon: Polygon2D,
+        to state: SearchState,
+        container: NestingContainer
+    ) -> CompactnessScore {
+        let polygons = state.placements.map(\.worldPolygon) + [polygon]
+        let firstBounds = polygons[0].bounds
+        let occupiedBounds = polygons.dropFirst().reduce(firstBounds) {
+            $0.union($1.bounds)
+        }
+        let radialExtent = polygons
+            .flatMap(\.vertices)
+            .map { $0.distanceSquared(to: container.center) }
+            .max() ?? 0
+        return CompactnessScore(
+            radialExtentSquared: radialExtent,
+            occupiedBoundsArea: occupiedBounds.area,
+            centerDistanceSquared: occupiedBounds.center.distanceSquared(to: container.center)
+        )
     }
 
     private func isFeasible(
         variant: Variant,
         origin: Vec2,
         against state: SearchState,
-        container: RectangularContainer,
+        container: NestingContainer,
         clearance: Double
     ) throws -> Bool {
         let world = variant.polygon.translated(by: origin)
-        let usable = BoundingBox2D(
-            min: Vec2(x: container.edgeMargin, y: container.edgeMargin),
-            max: Vec2(
-                x: container.width - container.edgeMargin,
-                y: container.height - container.edgeMargin
-            )
-        )
-        guard world.vertices.allSatisfy({ usable.contains($0, margin: -1e-7) }) else { return false }
+        guard container.contains(world) else { return false }
 
         for placed in state.placements {
             let relative = origin - placed.origin
@@ -290,9 +339,15 @@ private struct SearchState: Sendable {
         )
     }
 
-    func isBetter(than other: SearchState, container: RectangularContainer) -> Bool {
+    func isBetter(than other: SearchState, container: NestingContainer) -> Bool {
         if placements.count != other.placements.count { return placements.count > other.placements.count }
         if abs(placedArea - other.placedArea) > 1e-7 { return placedArea > other.placedArea }
+
+        let firstRadius = maximumRadialExtentSquared(from: container.center)
+        let secondRadius = other.maximumRadialExtentSquared(from: container.center)
+        if container.shape == .circle, abs(firstRadius - secondRadius) > 1e-7 {
+            return firstRadius < secondRadius
+        }
 
         let firstBounds = occupiedBounds
         let secondBounds = other.occupiedBounds
@@ -307,11 +362,38 @@ private struct SearchState: Sendable {
         return firstKey < secondKey
     }
 
+    private func maximumRadialExtentSquared(from center: Vec2) -> Double {
+        placements
+            .flatMap { $0.worldPolygon.vertices }
+            .map { $0.distanceSquared(to: center) }
+            .max() ?? 0
+    }
+
     private var occupiedBounds: BoundingBox2D {
         guard let first = placements.first?.worldPolygon.bounds else {
             return BoundingBox2D(min: .zero, max: .zero)
         }
         return placements.dropFirst().reduce(first) { $0.union($1.worldPolygon.bounds) }
+    }
+}
+
+private struct CompactnessScore {
+    let radialExtentSquared: Double
+    let occupiedBoundsArea: Double
+    let centerDistanceSquared: Double
+
+    func isBetter(than other: CompactnessScore, shape: NestingContainerShape) -> Bool {
+        if shape == .circle,
+           abs(radialExtentSquared - other.radialExtentSquared) > 1e-7 {
+            return radialExtentSquared < other.radialExtentSquared
+        }
+        if abs(occupiedBoundsArea - other.occupiedBoundsArea) > 1e-7 {
+            return occupiedBoundsArea < other.occupiedBoundsArea
+        }
+        if abs(centerDistanceSquared - other.centerDistanceSquared) > 1e-7 {
+            return centerDistanceSquared < other.centerDistanceSquared
+        }
+        return false
     }
 }
 

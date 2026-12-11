@@ -115,7 +115,9 @@ final class ExperienceModel: ObservableObject {
         solvingTask?.cancel()
         errorMessage = nil
         recommendation = nil
-        currentSnapshot = .preparing(candidateLimit: configuration.candidateBudget.rawValue)
+        currentSnapshot = .preparing(
+            candidateLimit: configuration.candidateBudget.evaluationLimit(for: includedPieces.count)
+        )
         step = .solving
         isWorking = true
 

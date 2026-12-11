@@ -28,22 +28,21 @@ final class CoreNestingService: ExperienceNestingService {
         }
 
         let (rotationStep, beamWidth): (Int, Int) = {
-            guard configuration.allowsRotation else { return (360, 5) }
             switch configuration.candidateBudget {
-            case .quick: return (90, 4)
-            case .balanced: return (45, 6)
-            case .thorough: return (30, 10)
+            case .quick: return (configuration.allowsRotation ? 90 : 360, 8)
+            case .balanced: return (configuration.allowsRotation ? 45 : 360, 16)
+            case .thorough: return (configuration.allowsRotation ? 30 : 360, 24)
             }
         }()
         let options = NestingOptions(
             rotationStepDegrees: rotationStep,
             clearance: configuration.pieceGap,
-            candidateBudget: configuration.candidateBudget.rawValue,
+            candidateBudget: configuration.candidateBudget.evaluationLimit(for: pieces.count),
             beamWidth: beamWidth
         )
-        let container = RectangularContainer(
-            width: configuration.frameSize.width,
-            height: configuration.frameSize.height,
+        let diameter = min(configuration.frameSize.width, configuration.frameSize.height)
+        let container = NestingContainer.circle(
+            diameter: diameter,
             edgeMargin: configuration.edgeMargin
         )
 
@@ -79,14 +78,14 @@ final class CoreNestingService: ExperienceNestingService {
         }
 
         let pieceArea = nestingPieces.reduce(0) { $0 + $1.polygon.area }
-        let usableWidth = max(1, configuration.frameSize.width - 2 * configuration.edgeMargin)
-        let usableHeight = max(1, configuration.frameSize.height - 2 * configuration.edgeMargin)
-        let explanation = "선택한 바다유리 \(pieces.count)개를 모두 사용했습니다. NFP와 민코프스키 합으로 충돌을 검사했으며, 이산 회전과 정해진 후보 예산 안에서 찾은 추천안입니다."
+        let usableRadius = max(0.001, diameter / 2 - configuration.edgeMargin)
+        let usableArea = Double.pi * usableRadius * usableRadius
+        let explanation = "선택한 바다유리 \(pieces.count)개를 모두 사용했습니다. 각 조각 쌍의 NFP를 민코프스키 합으로 계산해 충돌을 검사하고, 원형 티코스터 안에서 빈 공간이 작도록 중심 밀집도를 비교한 추천안입니다."
 
         return NestingRecommendation(
             placements: Self.displayPlacements(result.placements, pieces: pieces),
             exploredCandidates: result.evaluatedCandidates,
-            fillRatio: min(1, pieceArea / (usableWidth * usableHeight)),
+            fillRatio: min(1, pieceArea / usableArea),
             elapsedSeconds: Date().timeIntervalSince(startedAt),
             explanation: explanation + " 선택한 전체 윤곽 면적은 약 \(Int(pieceArea.rounded())) mm²입니다.",
             isDemo: false

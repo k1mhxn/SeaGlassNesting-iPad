@@ -10,17 +10,68 @@ public struct NestingPiece: Identifiable, Sendable {
     }
 }
 
-public struct RectangularContainer: Equatable, Sendable {
+public enum NestingContainerShape: Equatable, Sendable {
+    case rectangle
+    case circle
+}
+
+public struct NestingContainer: Equatable, Sendable {
     public var width: Double
     public var height: Double
     public var edgeMargin: Double
+    public var shape: NestingContainerShape
 
-    public init(width: Double, height: Double, edgeMargin: Double) {
+    public init(
+        width: Double,
+        height: Double,
+        edgeMargin: Double,
+        shape: NestingContainerShape = .rectangle
+    ) {
         self.width = width
         self.height = height
         self.edgeMargin = edgeMargin
+        self.shape = shape
+    }
+
+    public static func circle(diameter: Double, edgeMargin: Double) -> NestingContainer {
+        NestingContainer(
+            width: diameter,
+            height: diameter,
+            edgeMargin: edgeMargin,
+            shape: .circle
+        )
+    }
+
+    public var center: Vec2 {
+        Vec2(x: width / 2, y: height / 2)
+    }
+
+    public var usableRadius: Double {
+        max(0, min(width, height) / 2 - edgeMargin)
+    }
+
+    public func contains(_ polygon: Polygon2D, epsilon: Double = 1e-7) -> Bool {
+        switch shape {
+        case .rectangle:
+            let usable = BoundingBox2D(
+                min: Vec2(x: edgeMargin, y: edgeMargin),
+                max: Vec2(x: width - edgeMargin, y: height - edgeMargin)
+            )
+            return polygon.vertices.allSatisfy {
+                usable.contains($0, margin: -epsilon)
+            }
+        case .circle:
+            let permittedRadius = usableRadius + epsilon
+            let permittedRadiusSquared = permittedRadius * permittedRadius
+            return polygon.vertices.allSatisfy {
+                $0.distanceSquared(to: center) <= permittedRadiusSquared
+            }
+        }
     }
 }
+
+/// Backward-compatible name retained for rectangle-focused callers and tests.
+public typealias RectangularContainer = NestingContainer
 
 public struct NestingOptions: Equatable, Sendable {
     public var rotationStepDegrees: Int
@@ -78,4 +129,3 @@ public struct SolverResult: Equatable, Sendable {
     public let evaluatedCandidates: Int
     public let allPiecesPlaced: Bool
 }
-

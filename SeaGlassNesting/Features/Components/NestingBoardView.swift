@@ -76,36 +76,34 @@ struct NestingBoardView: View {
             let verticalPadding: CGFloat = 28
             let usableWidth = max(1, proxy.size.width - horizontalPadding * 2)
             let usableHeight = max(1, proxy.size.height - verticalPadding * 2)
-            let frameWidth = CGFloat(frameSize.width)
-            let frameHeight = CGFloat(frameSize.height)
+            let diameter = CGFloat(max(1, min(frameSize.width, frameSize.height)))
             let margin = CGFloat(edgeMargin)
-            let scale = min(usableWidth / frameWidth, usableHeight / frameHeight)
-            let boardWidth = frameWidth * scale
-            let boardHeight = frameHeight * scale
-            let originX = (proxy.size.width - boardWidth) / 2
-            let originY = (proxy.size.height - boardHeight) / 2
+            let scale = min(usableWidth, usableHeight) / diameter
+            let boardDiameter = diameter * scale
+            let originX = (proxy.size.width - boardDiameter) / 2
+            let originY = (proxy.size.height - boardDiameter) / 2
 
             ZStack(alignment: .topLeading) {
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                Circle()
                     .fill(Color.white.opacity(0.72))
                     .overlay {
                         if showsGrid {
                             BoardGrid()
-                                .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+                                .clipShape(Circle())
                         }
                     }
                     .overlay {
-                        RoundedRectangle(cornerRadius: 24, style: .continuous)
+                        Circle()
                             .stroke(SeaGlassTheme.oceanDark.opacity(0.72), lineWidth: 3)
                     }
-                    .frame(width: boardWidth, height: boardHeight)
+                    .frame(width: boardDiameter, height: boardDiameter)
                     .position(x: proxy.size.width / 2, y: proxy.size.height / 2)
 
-                RoundedRectangle(cornerRadius: max(4, 24 - margin * scale / 2), style: .continuous)
+                Circle()
                     .stroke(SeaGlassTheme.warning.opacity(0.45), style: StrokeStyle(lineWidth: 1.5, dash: [7, 6]))
                     .frame(
-                        width: max(1, boardWidth - margin * scale * 2),
-                        height: max(1, boardHeight - margin * scale * 2)
+                        width: max(1, boardDiameter - margin * scale * 2),
+                        height: max(1, boardDiameter - margin * scale * 2)
                     )
                     .position(x: proxy.size.width / 2, y: proxy.size.height / 2)
 
@@ -131,7 +129,7 @@ struct NestingBoardView: View {
         }
         .background(SeaGlassTheme.sand.opacity(0.54), in: RoundedRectangle(cornerRadius: 30, style: .continuous))
         .overlay(alignment: .bottomTrailing) {
-            Text("\(Int(frameSize.width)) × \(Int(frameSize.height)) mm")
+            Text("지름 \(Int(min(frameSize.width, frameSize.height))) mm")
                 .font(.caption.weight(.bold))
                 .foregroundStyle(SeaGlassTheme.mutedInk)
                 .padding(10)
@@ -139,7 +137,7 @@ struct NestingBoardView: View {
                 .padding(14)
         }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("티코스터 틀 안의 바다유리 배치")
+        .accessibilityLabel("원형 티코스터 안의 바다유리 배치")
     }
 }
 

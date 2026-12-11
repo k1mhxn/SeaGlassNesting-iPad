@@ -62,4 +62,91 @@ final class NestingTests: XCTestCase {
         XCTAssertFalse(result.allPiecesPlaced)
         XCTAssertLessThan(result.placements.count, pieces.count)
     }
+
+    func testCircularContainerUsesTheRealRoundBoundary() {
+        let container = NestingContainer.circle(diameter: 90, edgeMargin: 3)
+        let centeredSquare = Polygon2D(vertices: [
+            Vec2(x: 35, y: 35),
+            Vec2(x: 55, y: 35),
+            Vec2(x: 55, y: 55),
+            Vec2(x: 35, y: 55)
+        ])
+        let cornerSquare = Polygon2D(vertices: [
+            Vec2(x: 3, y: 3),
+            Vec2(x: 13, y: 3),
+            Vec2(x: 13, y: 13),
+            Vec2(x: 3, y: 13)
+        ])
+
+        XCTAssertTrue(container.contains(centeredSquare))
+        XCTAssertFalse(container.contains(cornerSquare))
+    }
+
+    func testSolverPacksAllFourMeasuredPiecesInsideCircularCoaster() async throws {
+        let sizes = [
+            Vec2(x: 25, y: 20),
+            Vec2(x: 22, y: 27),
+            Vec2(x: 27, y: 19),
+            Vec2(x: 19, y: 22)
+        ]
+        let pieces = sizes.map { size in
+            NestingPiece(id: UUID(), polygon: demoPolygon(width: size.x, height: size.y))
+        }
+        let container = NestingContainer.circle(diameter: 90, edgeMargin: 3)
+
+        let result = try await BeamSearchNestSolver().solve(
+            pieces: pieces,
+            container: container,
+            options: NestingOptions(
+                rotationStepDegrees: 45,
+                clearance: 1.5,
+                candidateBudget: 20_000,
+                beamWidth: 16
+            )
+        )
+
+        XCTAssertTrue(result.allPiecesPlaced)
+        XCTAssertEqual(result.placements.count, pieces.count)
+        XCTAssertTrue(result.placements.allSatisfy { container.contains($0.worldPolygon) })
+    }
+
+    func testSolverIsNotLimitedToFourPieces() async throws {
+        let pieces = (0..<6).map { index in
+            NestingPiece(
+                id: UUID(),
+                polygon: demoPolygon(
+                    width: 13 + Double(index % 2),
+                    height: 12 + Double(index % 3)
+                )
+            )
+        }
+        let container = NestingContainer.circle(diameter: 90, edgeMargin: 3)
+
+        let result = try await BeamSearchNestSolver().solve(
+            pieces: pieces,
+            container: container,
+            options: NestingOptions(
+                rotationStepDegrees: 90,
+                clearance: 1,
+                candidateBudget: 20_000,
+                beamWidth: 16
+            )
+        )
+
+        XCTAssertTrue(result.allPiecesPlaced)
+        XCTAssertEqual(result.placements.count, 6)
+        XCTAssertTrue(result.placements.allSatisfy { container.contains($0.worldPolygon) })
+    }
+
+    private func demoPolygon(width: Double, height: Double) -> Polygon2D {
+        Polygon2D(vertices: [
+            Vec2(x: 0.12 * width, y: 0.18 * height),
+            Vec2(x: 0.48 * width, y: 0.03 * height),
+            Vec2(x: 0.86 * width, y: 0.16 * height),
+            Vec2(x: 0.98 * width, y: 0.55 * height),
+            Vec2(x: 0.72 * width, y: 0.93 * height),
+            Vec2(x: 0.28 * width, y: 0.98 * height),
+            Vec2(x: 0.03 * width, y: 0.63 * height)
+        ])
+    }
 }
