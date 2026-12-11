@@ -71,6 +71,7 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
             interfaceOrientation: orientation,
             viewportSize: viewportSize,
             depthQuality: quality,
+            expectedPieceCount: configuration.expectedPieceCount,
             maximumPieceCount: min(20, configuration.expectedPieceCount + 4)
         )
         pause()
@@ -185,6 +186,7 @@ private struct VisionSeaGlassAnalyzer {
         interfaceOrientation: UIInterfaceOrientation,
         viewportSize: CGSize,
         depthQuality: Double,
+        expectedPieceCount: Int,
         maximumPieceCount: Int
     ) throws -> RecognitionDraft {
         let request = VNDetectContoursRequest()
@@ -323,7 +325,7 @@ private struct VisionSeaGlassAnalyzer {
             pieces: pieces,
             measuredArea: MillimeterSize(width: 240, height: 180),
             capturedAt: Date(),
-            sourceDescription: "목표 \(configuration.expectedPieceCount)개 · LiDAR 평면 투영 · 깊이 품질 \(Int((depthQuality * 100).rounded()))% · RGB 윤곽"
+            sourceDescription: "목표 \(expectedPieceCount)개 · LiDAR 평면 투영 · 깊이 품질 \(Int((depthQuality * 100).rounded()))% · RGB 윤곽"
         )
     }
 }
