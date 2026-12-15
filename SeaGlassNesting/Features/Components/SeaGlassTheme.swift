@@ -1,21 +1,53 @@
+import Foundation
 import SwiftUI
 
 enum SeaGlassTheme {
-    static let ink = Color(red: 0.055, green: 0.16, blue: 0.19)
-    static let mutedInk = Color(red: 0.27, green: 0.39, blue: 0.41)
-    static let ocean = Color(red: 0.00, green: 0.43, blue: 0.49)
-    static let oceanDark = Color(red: 0.00, green: 0.29, blue: 0.34)
-    static let mint = Color(red: 0.69, green: 0.91, blue: 0.84)
-    static let sand = Color(red: 0.96, green: 0.93, blue: 0.84)
-    static let foam = Color(red: 0.94, green: 0.98, blue: 0.97)
-    static let line = Color(red: 0.80, green: 0.87, blue: 0.85)
-    static let warning = Color(red: 0.78, green: 0.39, blue: 0.13)
+    static let ink = Color(red: 0.035, green: 0.105, blue: 0.225)
+    static let mutedInk = Color(red: 0.29, green: 0.38, blue: 0.51)
+    static let ocean = Color(red: 0.075, green: 0.34, blue: 0.78)
+    static let oceanDark = Color(red: 0.035, green: 0.19, blue: 0.45)
+    static let electricBlue = Color(red: 0.10, green: 0.52, blue: 0.92)
+    static let mint = Color(red: 0.78, green: 0.89, blue: 1.00)
+    static let sand = Color(red: 0.92, green: 0.96, blue: 1.00)
+    static let foam = Color(red: 0.965, green: 0.98, blue: 1.00)
+    static let line = Color(red: 0.78, green: 0.86, blue: 0.96)
+    static let warning = Color(red: 0.78, green: 0.40, blue: 0.08)
 
     static let background = LinearGradient(
-        colors: [Color.white, foam, Color(red: 0.89, green: 0.96, blue: 0.95)],
+        colors: [Color.white, foam, Color(red: 0.88, green: 0.93, blue: 1.00)],
         startPoint: .topLeading,
         endPoint: .bottomTrailing
     )
+}
+
+struct BlueAmbientBackground: View {
+    let reduceMotion: Bool
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: reduceMotion)) { context in
+            let time = context.date.timeIntervalSinceReferenceDate
+            ZStack {
+                SeaGlassTheme.background
+                Circle()
+                    .fill(SeaGlassTheme.electricBlue.opacity(0.075))
+                    .frame(width: 460, height: 460)
+                    .blur(radius: 24)
+                    .offset(
+                        x: -360 + CGFloat(sin(time / 4.3)) * 32,
+                        y: -240 + CGFloat(cos(time / 5.1)) * 24
+                    )
+                Circle()
+                    .fill(SeaGlassTheme.ocean.opacity(0.055))
+                    .frame(width: 560, height: 560)
+                    .blur(radius: 32)
+                    .offset(
+                        x: 430 + CGFloat(cos(time / 5.7)) * 38,
+                        y: 330 + CGFloat(sin(time / 4.8)) * 30
+                    )
+            }
+        }
+        .ignoresSafeArea()
+    }
 }
 
 extension SeaGlassColorToken {
@@ -37,12 +69,12 @@ struct BoothCardModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .padding(padding)
-            .background(.white.opacity(0.94), in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+            .background(.white.opacity(0.93), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 28, style: .continuous)
-                    .stroke(SeaGlassTheme.line.opacity(0.75), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .stroke(SeaGlassTheme.line.opacity(0.9), lineWidth: 1)
             }
-            .shadow(color: SeaGlassTheme.ink.opacity(0.08), radius: 22, y: 10)
+            .shadow(color: SeaGlassTheme.oceanDark.opacity(0.08), radius: 18, y: 8)
     }
 }
 
@@ -63,10 +95,11 @@ struct PrimaryActionButtonStyle: ButtonStyle {
             .frame(minHeight: 58)
             .background(
                 isEnabled ? SeaGlassTheme.ocean : SeaGlassTheme.mutedInk.opacity(0.38),
-                in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
             )
-            .scaleEffect(configuration.isPressed ? 0.98 : 1)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+            .shadow(color: isEnabled ? SeaGlassTheme.ocean.opacity(0.20) : .clear, radius: 10, y: 4)
+            .scaleEffect(configuration.isPressed ? 0.975 : 1)
+            .animation(.spring(response: 0.24, dampingFraction: 0.82), value: configuration.isPressed)
     }
 }
 
@@ -77,11 +110,13 @@ struct SecondaryActionButtonStyle: ButtonStyle {
             .foregroundStyle(SeaGlassTheme.oceanDark)
             .padding(.horizontal, 22)
             .frame(minHeight: 56)
-            .background(.white.opacity(configuration.isPressed ? 0.72 : 0.94), in: RoundedRectangle(cornerRadius: 18))
+            .background(.white.opacity(configuration.isPressed ? 0.76 : 0.94), in: RoundedRectangle(cornerRadius: 14))
             .overlay {
-                RoundedRectangle(cornerRadius: 18)
+                RoundedRectangle(cornerRadius: 14)
                     .stroke(SeaGlassTheme.line, lineWidth: 1)
             }
+            .scaleEffect(configuration.isPressed ? 0.98 : 1)
+            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
     }
 }
 
@@ -94,7 +129,34 @@ struct DemoModeBadge: View {
             .foregroundStyle(SeaGlassTheme.oceanDark)
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background(SeaGlassTheme.mint.opacity(0.7), in: Capsule())
+            .background(SeaGlassTheme.mint.opacity(0.82), in: Capsule())
+    }
+}
+
+struct ClubBrandMark: View {
+    var compact = false
+
+    var body: some View {
+        HStack(spacing: compact ? 0 : 14) {
+            Image("ClubLogo")
+                .resizable()
+                .scaledToFit()
+                .frame(width: compact ? 68 : 92, height: compact ? 68 : 92)
+                .accessibilityHidden(true)
+
+            if !compact {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("송도고등학교")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(SeaGlassTheme.mutedInk)
+                    Text("수학체험부")
+                        .font(.title3.weight(.black))
+                        .foregroundStyle(SeaGlassTheme.oceanDark)
+                }
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("송도고등학교 수학체험부")
     }
 }
 
@@ -130,6 +192,8 @@ struct ScreenHeader: View {
             }
 
             Spacer(minLength: 0)
+
+            ClubBrandMark(compact: true)
         }
     }
 }
@@ -154,6 +218,10 @@ struct MetricChip: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(SeaGlassTheme.foam, in: RoundedRectangle(cornerRadius: 14))
+        .background(SeaGlassTheme.sand.opacity(0.88), in: RoundedRectangle(cornerRadius: 12))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(SeaGlassTheme.line.opacity(0.75), lineWidth: 1)
+        }
     }
 }

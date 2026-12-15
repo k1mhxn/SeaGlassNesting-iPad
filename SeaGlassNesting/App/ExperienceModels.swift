@@ -239,9 +239,9 @@ enum ExperienceServiceError: LocalizedError {
         case .trackingNotReady:
             "카메라 추적이 아직 안정되지 않았어요. iPad를 잠시 멈춘 뒤 다시 촬영해 주세요."
         case .noStablePlane:
-            "측정 매트의 평면을 찾지 못했어요. 매트 전체가 보이도록 iPad를 평행하게 맞춰 주세요."
+            "책상 평면을 안정적으로 찾지 못했어요. iPad를 책상과 평행하게 1~2초 멈춘 뒤 다시 촬영해 주세요."
         case .noContours:
-            "바다유리 윤곽을 찾지 못했어요. 무광 측정 매트 위에 서로 떨어뜨려 놓고 다시 촬영해 주세요."
+            "바다유리 윤곽을 찾지 못했어요. 무늬가 적은 책상에서 조각을 서로 2 cm 이상 떨어뜨리고, 측면 빛이 가장자리에 닿게 한 뒤 다시 촬영해 주세요."
         case .noPieces:
             "계산에 사용할 바다유리를 한 개 이상 선택해 주세요."
         case let .pieceCountMismatch(expected, actual):

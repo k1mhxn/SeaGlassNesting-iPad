@@ -1,5 +1,6 @@
 import ARKit
 import AVFoundation
+import CoreImage
 import Foundation
 import ImageIO
 import SceneKit
@@ -9,7 +10,7 @@ import Vision
 
 @MainActor
 final class ARKitCaptureService: NSObject, ExperienceCaptureService {
-    let sourceName = "LiDAR 평면 + RGB 윤곽"
+    let sourceName = "책상 직접 인식 · LiDAR + RGB"
     let isDemo = false
     let session = ARSession()
 
@@ -29,7 +30,11 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
             let configuration = ARWorldTrackingConfiguration()
             configuration.worldAlignment = .gravity
             configuration.planeDetection = [.horizontal]
-            configuration.frameSemantics.insert(.sceneDepth)
+            if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) {
+                configuration.frameSemantics.insert(.smoothedSceneDepth)
+            } else {
+                configuration.frameSemantics.insert(.sceneDepth)
+            }
             configuration.environmentTexturing = .none
             session.run(configuration, options: [.resetTracking, .removeExistingAnchors])
             hasStarted = true
@@ -45,37 +50,93 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
 
     func capture(configuration: ExperienceConfiguration) async throws -> RecognitionDraft {
         try await prepare()
-        guard let frame = session.currentFrame else { throw ExperienceServiceError.captureUnavailable }
-
-        guard case .normal = frame.camera.trackingState else {
+        let (frame, plane) = try await captureReadyFrame()
+        guard let depth = frame.smoothedSceneDepth ?? frame.sceneDepth else {
             throw ExperienceServiceError.trackingNotReady
-        }
-        guard let depth = frame.sceneDepth else { throw ExperienceServiceError.trackingNotReady }
-
-        let horizontalPlanes = frame.anchors.compactMap { $0 as? ARPlaneAnchor }.filter {
-            $0.alignment == .horizontal
-        }
-        guard let plane = horizontalPlanes.max(by: {
-            ($0.planeExtent.width * $0.planeExtent.height)
-                < ($1.planeExtent.width * $1.planeExtent.height)
-        }) else {
-            throw ExperienceServiceError.noStablePlane
         }
 
         let orientation = Self.interfaceOrientation
         let quality = DepthQualityEvaluator.evaluate(depth)
-        let analyzer = VisionSeaGlassAnalyzer()
-        let draft = try analyzer.analyze(
-            frame: frame,
-            planeTransform: plane.transform,
-            interfaceOrientation: orientation,
-            viewportSize: viewportSize,
-            depthQuality: quality,
-            expectedPieceCount: configuration.expectedPieceCount,
-            maximumPieceCount: min(20, configuration.expectedPieceCount + 4)
-        )
+        let viewport = viewportSize
+        let expectedCount = configuration.expectedPieceCount
+        let planeTransform = plane.transform
+        let draft = try await Task.detached(priority: .userInitiated) {
+            try VisionSeaGlassAnalyzer().analyze(
+                frame: frame,
+                planeTransform: planeTransform,
+                interfaceOrientation: orientation,
+                viewportSize: viewport,
+                depthQuality: quality,
+                expectedPieceCount: expectedCount,
+                maximumPieceCount: min(20, expectedCount + 4)
+            )
+        }.value
         pause()
         return draft
+    }
+
+    /// Waits briefly for a normal-tracking frame and deliberately prefers the
+    /// nearby horizontal surface. This avoids using a large floor anchor when
+    /// the sea glass is actually spread on a desk above it.
+    private func captureReadyFrame() async throws -> (ARFrame, ARPlaneAnchor) {
+        for _ in 0..<24 {
+            try Task.checkCancellation()
+            if let frame = session.currentFrame,
+               case .normal = frame.camera.trackingState,
+               (frame.smoothedSceneDepth ?? frame.sceneDepth) != nil,
+               let plane = Self.bestDeskPlane(in: frame) {
+                return (frame, plane)
+            }
+            try await Task.sleep(nanoseconds: 80_000_000)
+        }
+
+        guard let frame = session.currentFrame else {
+            throw ExperienceServiceError.captureUnavailable
+        }
+        guard case .normal = frame.camera.trackingState else {
+            throw ExperienceServiceError.trackingNotReady
+        }
+        throw ExperienceServiceError.noStablePlane
+    }
+
+    private static func bestDeskPlane(in frame: ARFrame) -> ARPlaneAnchor? {
+        let cameraPosition = SIMD3<Float>(
+            frame.camera.transform.columns.3.x,
+            frame.camera.transform.columns.3.y,
+            frame.camera.transform.columns.3.z
+        )
+        let planes = frame.anchors.compactMap { $0 as? ARPlaneAnchor }.filter { plane in
+            guard plane.alignment == .horizontal else { return false }
+            let area = plane.planeExtent.width * plane.planeExtent.height
+            let position = SIMD3<Float>(
+                plane.transform.columns.3.x,
+                plane.transform.columns.3.y,
+                plane.transform.columns.3.z
+            )
+            let distance = simd_distance(cameraPosition, position)
+            return area >= 0.015 && distance >= 0.18 && distance <= 1.6
+        }
+
+        return planes.max { lhs, rhs in
+            deskPlaneScore(lhs, cameraPosition: cameraPosition)
+                < deskPlaneScore(rhs, cameraPosition: cameraPosition)
+        }
+    }
+
+    private static func deskPlaneScore(
+        _ plane: ARPlaneAnchor,
+        cameraPosition: SIMD3<Float>
+    ) -> Float {
+        let position = SIMD3<Float>(
+            plane.transform.columns.3.x,
+            plane.transform.columns.3.y,
+            plane.transform.columns.3.z
+        )
+        let distance = simd_distance(cameraPosition, position)
+        let area = plane.planeExtent.width * plane.planeExtent.height
+        let tableBonus: Float = plane.classification == .table ? 8 : 0
+        let floorPenalty: Float = plane.classification == .floor ? 6 : 0
+        return tableBonus - floorPenalty + min(area, 0.8) * 2.5 - distance * 1.8
     }
 
     func pause() {
@@ -180,6 +241,19 @@ private enum DepthQualityEvaluator {
 }
 
 private struct VisionSeaGlassAnalyzer {
+    private struct ContourPass {
+        let image: CIImage
+        let contrast: Float
+        let detectsDarkOnLight: Bool
+        let reliability: Double
+    }
+
+    private struct ContourCandidate {
+        let polygon: Polygon2D
+        let imageBounds: BoundingBox2D
+        let score: Double
+    }
+
     func analyze(
         frame: ARFrame,
         planeTransform: simd_float4x4,
@@ -189,21 +263,35 @@ private struct VisionSeaGlassAnalyzer {
         expectedPieceCount: Int,
         maximumPieceCount: Int
     ) throws -> RecognitionDraft {
-        let request = VNDetectContoursRequest()
-        request.contrastAdjustment = 1.5
-        request.detectsDarkOnLight = true
-        request.maximumImageDimension = 1_024
-        request.regionOfInterest = CGRect(x: 0.08, y: 0.08, width: 0.84, height: 0.84)
-
-        let handler = VNImageRequestHandler(
-            cvPixelBuffer: frame.capturedImage,
-            orientation: .up,
-            options: [:]
+        let sourceImage = CIImage(cvPixelBuffer: frame.capturedImage)
+        let neutralImage = sourceImage.applyingFilter(
+            "CIColorControls",
+            parameters: [
+                kCIInputSaturationKey: 0.35,
+                kCIInputContrastKey: 1.18,
+                kCIInputBrightnessKey: 0.01
+            ]
         )
-        try handler.perform([request])
-        guard let observation = request.results?.first else {
-            throw ExperienceServiceError.noContours
-        }
+        let detailImage = neutralImage
+            .applyingFilter(
+                "CIUnsharpMask",
+                parameters: [kCIInputRadiusKey: 2.0, kCIInputIntensityKey: 0.85]
+            )
+        let edgeImage = sourceImage
+            .applyingFilter("CIEdges", parameters: [kCIInputIntensityKey: 2.4])
+            .applyingFilter(
+                "CIColorControls",
+                parameters: [kCIInputSaturationKey: 0, kCIInputContrastKey: 1.55]
+            )
+        let passes = [
+            ContourPass(image: neutralImage, contrast: 1.15, detectsDarkOnLight: true, reliability: 1.00),
+            ContourPass(image: neutralImage, contrast: 1.15, detectsDarkOnLight: false, reliability: 0.98),
+            ContourPass(image: detailImage, contrast: 1.65, detectsDarkOnLight: true, reliability: 0.94),
+            ContourPass(image: detailImage, contrast: 1.65, detectsDarkOnLight: false, reliability: 0.92),
+            // Transparent and translucent glass is often visible as a refracted
+            // edge rather than a reliable LiDAR return. This pass recovers it.
+            ContourPass(image: edgeImage, contrast: 1.30, detectsDarkOnLight: false, reliability: 0.84)
+        ]
 
         let displayTransform = frame.displayTransform(
             for: interfaceOrientation,
@@ -244,89 +332,176 @@ private struct VisionSeaGlassAnalyzer {
             throw ExperienceServiceError.noStablePlane
         }
         let screenDownAxis = simd_normalize(orthogonalDown)
+        var candidates: [ContourCandidate] = []
+        for pass in passes {
+            let passContours = try contours(in: pass)
+            for contour in passContours {
+                guard contour.pointCount >= 8,
+                      let approximation = try? contour.polygonApproximation(epsilon: 0.007) else {
+                    continue
+                }
+                let visionPoints = approximation.normalizedPath.linearizedPoints
+                guard visionPoints.count >= 3 else { continue }
+
+                let imageBounds = BoundingBox2D(points: visionPoints.map { Vec2(x: $0.x, y: $0.y) })
+                let imageCenter = imageBounds.center
+                guard imageBounds.width >= 0.012,
+                      imageBounds.height >= 0.012,
+                      imageBounds.width <= 0.38,
+                      imageBounds.height <= 0.38,
+                      imageBounds.area >= 0.00018,
+                      imageBounds.area <= 0.10,
+                      imageCenter.x >= 0.10,
+                      imageCenter.x <= 0.90,
+                      imageCenter.y >= 0.10,
+                      imageCenter.y <= 0.90 else {
+                    continue
+                }
+
+                let metricPoints: [Vec2] = visionPoints.compactMap { point in
+                    let normalizedImagePoint = CGPoint(x: point.x, y: 1 - point.y)
+                    let normalizedViewPoint = normalizedImagePoint.applying(displayTransform)
+                    let viewPoint = CGPoint(
+                        x: normalizedViewPoint.x * viewportSize.width,
+                        y: normalizedViewPoint.y * viewportSize.height
+                    )
+                    guard let worldPoint = frame.camera.unprojectPoint(
+                        viewPoint,
+                        ontoPlane: planeTransform,
+                        orientation: interfaceOrientation,
+                        viewportSize: viewportSize
+                    ) else { return nil }
+                    let offset = worldPoint - basisOrigin
+                    return Vec2(
+                        x: Double(simd_dot(offset, screenRightAxis)) * 1_000,
+                        y: Double(simd_dot(offset, screenDownAxis)) * 1_000
+                    )
+                }
+                guard metricPoints.count >= 3 else { continue }
+
+                let metricPolygon = PolygonGeometry.cleaned(Polygon2D(vertices: metricPoints))
+                guard (try? metricPolygon.validated()) != nil else { continue }
+                let bounds = metricPolygon.bounds
+                guard bounds.width >= 6, bounds.height >= 6,
+                      bounds.width <= 100, bounds.height <= 100,
+                      metricPolygon.area >= 25,
+                      metricPolygon.area / max(1, bounds.area) >= 0.22 else { continue }
+
+                let compactness = min(bounds.width, bounds.height) / max(bounds.width, bounds.height)
+                let centerDistance = hypot(imageCenter.x - 0.5, imageCenter.y - 0.5)
+                let centerScore = max(0, 1 - centerDistance / 0.62)
+                let fillScore = min(1, metricPolygon.area / max(1, bounds.area * 0.72))
+                let score = pass.reliability * 0.42
+                    + compactness * 0.18
+                    + centerScore * 0.16
+                    + fillScore * 0.16
+                    + min(1, Double(visionPoints.count) / 16) * 0.08
+                merge(
+                    ContourCandidate(polygon: metricPolygon, imageBounds: imageBounds, score: score),
+                    into: &candidates
+                )
+            }
+        }
+
         let colors = SeaGlassColorToken.allCases
-
-        var pieces: [RecognizedSeaGlass] = []
-        for contour in observation.topLevelContours {
-            guard contour.pointCount >= 8,
-                  let approximation = try? contour.polygonApproximation(epsilon: 0.007) else {
-                continue
+        let selectedCandidates = candidates
+            .sorted { lhs, rhs in
+                if abs(lhs.score - rhs.score) > 0.03 { return lhs.score > rhs.score }
+                return lhs.polygon.area > rhs.polygon.area
             }
-            let visionPoints = approximation.normalizedPath.linearizedPoints
-            guard visionPoints.count >= 3 else { continue }
+            .prefix(maximumPieceCount)
 
-            let imageBounds = BoundingBox2D(points: visionPoints.map { Vec2(x: $0.x, y: $0.y) })
-            let imageCenter = imageBounds.center
-            guard imageBounds.width >= 0.012,
-                  imageBounds.height >= 0.012,
-                  imageBounds.width <= 0.42,
-                  imageBounds.height <= 0.42,
-                  imageBounds.area >= 0.00018,
-                  imageBounds.area <= 0.12,
-                  imageCenter.x >= 0.14,
-                  imageCenter.x <= 0.86,
-                  imageCenter.y >= 0.14,
-                  imageCenter.y <= 0.86 else {
-                continue
-            }
-
-            let metricPoints: [Vec2] = visionPoints.compactMap { point in
-                let normalizedImagePoint = CGPoint(x: point.x, y: 1 - point.y)
-                let normalizedViewPoint = normalizedImagePoint.applying(displayTransform)
-                let viewPoint = CGPoint(
-                    x: normalizedViewPoint.x * viewportSize.width,
-                    y: normalizedViewPoint.y * viewportSize.height
-                )
-                guard let worldPoint = frame.camera.unprojectPoint(
-                    viewPoint,
-                    ontoPlane: planeTransform,
-                    orientation: interfaceOrientation,
-                    viewportSize: viewportSize
-                ) else { return nil }
-                let offset = worldPoint - basisOrigin
-                return Vec2(
-                    x: Double(simd_dot(offset, screenRightAxis)) * 1_000,
-                    y: Double(simd_dot(offset, screenDownAxis)) * 1_000
-                )
-            }
-            guard metricPoints.count >= 3 else { continue }
-
-            let metricPolygon = PolygonGeometry.cleaned(Polygon2D(vertices: metricPoints))
-            guard (try? metricPolygon.validated()) != nil else { continue }
-            let bounds = metricPolygon.bounds
-            guard bounds.width >= 6, bounds.height >= 6,
-                  bounds.width <= 100, bounds.height <= 100,
-                  metricPolygon.area >= 25 else { continue }
-
-            let normalized = metricPolygon.vertices.map {
+        var pieces = selectedCandidates.enumerated().map { index, candidate in
+            let bounds = candidate.polygon.bounds
+            let normalized = candidate.polygon.vertices.map {
                 NormalizedPoint(
                     x: ($0.x - bounds.min.x) / max(0.001, bounds.width),
                     y: ($0.y - bounds.min.y) / max(0.001, bounds.height)
                 )
             }
-            let confidence = max(0.35, min(0.99, 0.58 + depthQuality * 0.4))
-            pieces.append(
-                RecognizedSeaGlass(
-                    label: "바다유리 \(pieces.count + 1)",
-                    size: MillimeterSize(width: bounds.width, height: bounds.height),
-                    outline: normalized,
-                    confidence: confidence,
-                    color: colors[pieces.count % colors.count]
-                )
+            let confidence = max(
+                0.35,
+                min(0.99, 0.42 + depthQuality * 0.25 + candidate.score * 0.32)
             )
-            if pieces.count >= maximumPieceCount { break }
+            return RecognizedSeaGlass(
+                label: "바다유리 \(index + 1)",
+                size: MillimeterSize(width: bounds.width, height: bounds.height),
+                outline: normalized,
+                confidence: confidence,
+                color: colors[index % colors.count]
+            )
         }
 
         pieces.sort { ($0.size.width * $0.size.height) > ($1.size.width * $1.size.height) }
         for index in pieces.indices { pieces[index].label = "바다유리 \(index + 1)" }
         guard !pieces.isEmpty else { throw ExperienceServiceError.noContours }
 
+        let millimetersPerPointX = Double(simd_length(rightVector)) * 1_000 / Double(basisOffset)
+        let millimetersPerPointY = Double(simd_length(orthogonalDown)) * 1_000 / Double(basisOffset)
+        let measuredArea = MillimeterSize(
+            width: Double(viewportSize.width) * 0.88 * millimetersPerPointX,
+            height: Double(viewportSize.height) * 0.88 * millimetersPerPointY
+        )
+
         return RecognitionDraft(
             pieces: pieces,
-            measuredArea: MillimeterSize(width: 240, height: 180),
+            measuredArea: measuredArea,
             capturedAt: Date(),
-            sourceDescription: "목표 \(expectedPieceCount)개 · LiDAR 평면 투영 · 깊이 품질 \(Int((depthQuality * 100).rounded()))% · RGB 윤곽"
+            sourceDescription: "목표 \(expectedPieceCount)개 · 책상 평면 실측 · LiDAR 품질 \(Int((depthQuality * 100).rounded()))% · RGB 다중 윤곽"
         )
+    }
+
+    private func contours(in pass: ContourPass) throws -> [VNContour] {
+        let request = VNDetectContoursRequest()
+        request.contrastAdjustment = pass.contrast
+        request.detectsDarkOnLight = pass.detectsDarkOnLight
+        request.maximumImageDimension = 1_024
+        request.regionOfInterest = CGRect(x: 0.06, y: 0.06, width: 0.88, height: 0.88)
+
+        let handler = VNImageRequestHandler(ciImage: pass.image, orientation: .up, options: [:])
+        try handler.perform([request])
+        return request.results?.first?.topLevelContours ?? []
+    }
+
+    private func merge(_ candidate: ContourCandidate, into candidates: inout [ContourCandidate]) {
+        if let index = candidates.firstIndex(where: { isDuplicate(candidate, $0) }) {
+            let current = candidates[index]
+            let candidatePriority = candidate.score + log(max(1, candidate.polygon.area)) * 0.01
+            let currentPriority = current.score + log(max(1, current.polygon.area)) * 0.01
+            if candidatePriority > currentPriority {
+                candidates[index] = candidate
+            }
+        } else {
+            candidates.append(candidate)
+        }
+    }
+
+    private func isDuplicate(_ lhs: ContourCandidate, _ rhs: ContourCandidate) -> Bool {
+        let intersectionWidth = max(
+            0,
+            min(lhs.imageBounds.max.x, rhs.imageBounds.max.x)
+                - max(lhs.imageBounds.min.x, rhs.imageBounds.min.x)
+        )
+        let intersectionHeight = max(
+            0,
+            min(lhs.imageBounds.max.y, rhs.imageBounds.max.y)
+                - max(lhs.imageBounds.min.y, rhs.imageBounds.min.y)
+        )
+        let intersectionArea = intersectionWidth * intersectionHeight
+        let overlap = intersectionArea / max(1e-9, min(lhs.imageBounds.area, rhs.imageBounds.area))
+        if overlap >= 0.62 { return true }
+
+        let centerDistance = lhs.imageBounds.center.distance(to: rhs.imageBounds.center)
+        let referenceSize = max(
+            1e-6,
+            min(
+                min(lhs.imageBounds.width, lhs.imageBounds.height),
+                min(rhs.imageBounds.width, rhs.imageBounds.height)
+            )
+        )
+        return centerDistance < referenceSize * 0.22
+            && abs(lhs.imageBounds.width - rhs.imageBounds.width) < referenceSize * 0.30
+            && abs(lhs.imageBounds.height - rhs.imageBounds.height) < referenceSize * 0.30
     }
 }
 

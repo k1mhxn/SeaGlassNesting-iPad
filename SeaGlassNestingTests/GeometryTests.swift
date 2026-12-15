@@ -37,6 +37,31 @@ final class GeometryTests: XCTestCase {
         XCTAssertTrue(cells.allSatisfy { ConvexDecomposition.isConvex($0) })
     }
 
+    func testConcaveNFPContainsEveryPairwiseMinkowskiCell() throws {
+        let fixed = Polygon2D(vertices: [
+            Vec2(x: 0, y: 0),
+            Vec2(x: 30, y: 0),
+            Vec2(x: 30, y: 10),
+            Vec2(x: 10, y: 10),
+            Vec2(x: 10, y: 30),
+            Vec2(x: 0, y: 30)
+        ])
+        let moving = Polygon2D(vertices: [
+            Vec2(x: 0, y: 0),
+            Vec2(x: 9, y: 0),
+            Vec2(x: 5, y: 8)
+        ])
+
+        let fixedCells = try ConvexDecomposition.decompose(fixed)
+        let movingCells = try ConvexDecomposition.decompose(moving)
+        let nfp = try NoFitPolygon.build(fixed: fixed, moving: moving)
+
+        XCTAssertEqual(nfp.cells.count, fixedCells.count * movingCells.count)
+        XCTAssertTrue(nfp.cells.allSatisfy { ConvexDecomposition.isConvex($0) })
+        XCTAssertTrue(nfp.contains(relativeTranslation: Vec2(x: 4, y: 4)))
+        XCTAssertFalse(nfp.contains(relativeTranslation: Vec2(x: 50, y: 50)))
+    }
+
     func testSelfIntersectingContourIsRejected() {
         let bowTie = Polygon2D(vertices: [
             Vec2(x: 0, y: 0),
@@ -47,4 +72,3 @@ final class GeometryTests: XCTestCase {
         XCTAssertThrowsError(try bowTie.validated())
     }
 }
-

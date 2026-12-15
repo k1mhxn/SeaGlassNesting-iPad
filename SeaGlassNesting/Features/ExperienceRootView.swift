@@ -6,7 +6,7 @@ struct ExperienceRootView: View {
 
     var body: some View {
         ZStack {
-            SeaGlassTheme.background.ignoresSafeArea()
+            BlueAmbientBackground(reduceMotion: model.configuration.reduceMotion)
 
             Group {
                 switch model.step {
@@ -23,6 +23,16 @@ struct ExperienceRootView: View {
                 }
             }
             .padding(28)
+            .transition(.asymmetric(
+                insertion: .opacity.combined(with: .move(edge: .trailing)),
+                removal: .opacity.combined(with: .scale(scale: 0.985))
+            ))
+            .animation(
+                model.configuration.reduceMotion
+                    ? nil
+                    : .spring(response: 0.48, dampingFraction: 0.88),
+                value: model.step
+            )
         }
         .sheet(isPresented: $model.isSettingsPresented) {
             SettingsScreen(model: model)
@@ -48,9 +58,7 @@ private struct WelcomeScreen: View {
         HStack(spacing: 32) {
             VStack(alignment: .leading, spacing: 22) {
                 HStack {
-                    Label("송도고등학교 수학체험부", systemImage: "function")
-                        .font(.headline.weight(.bold))
-                        .foregroundStyle(SeaGlassTheme.oceanDark)
+                    ClubBrandMark()
                     Spacer()
                     Button {
                         model.isSettingsPresented = true
@@ -66,10 +74,10 @@ private struct WelcomeScreen: View {
                     .font(.title2.weight(.bold))
                     .foregroundStyle(SeaGlassTheme.ocean)
                 Text("NFP와 민코프스키 합으로\n바다유리 키링 배치하기")
-                    .font(.system(size: 48, weight: .black, design: .rounded))
+                    .font(.system(size: 48, weight: .black, design: .default))
                     .foregroundStyle(SeaGlassTheme.ink)
                     .minimumScaleFactor(0.75)
-                Text("LiDAR로 촬영 평면을 실측하고, RGB 영상에서 찾은 바다유리 윤곽을 틀 안에 겹치지 않게 배치해 봐요.")
+                Text("측정 매트 없이 책상 평면을 LiDAR로 실측하고, RGB 다중 윤곽 분석으로 찾은 바다유리를 원형 틀 안에 겹치지 않게 배치합니다.")
                     .font(.title3)
                     .foregroundStyle(SeaGlassTheme.mutedInk)
                     .fixedSize(horizontal: false, vertical: true)
@@ -85,7 +93,7 @@ private struct WelcomeScreen: View {
                     Button {
                         model.beginExperience()
                     } label: {
-                        Label("LiDAR 체험 시작", systemImage: "viewfinder.circle.fill")
+                        Label("책상 위 LiDAR 체험 시작", systemImage: "viewfinder.circle.fill")
                     }
                     .buttonStyle(PrimaryActionButtonStyle())
 
@@ -97,7 +105,7 @@ private struct WelcomeScreen: View {
                     .buttonStyle(SecondaryActionButtonStyle())
                 }
 
-                Text("권장 기기: LiDAR가 있는 iPad Pro 12.9형 5·6세대 · 세로 거치대와 무광 측정 매트 사용")
+                Text("권장: LiDAR가 있는 iPad Pro 12.9형 5·6세대 · 무늬가 적은 책상 · 유리 사이 2 cm 이상 · 부드러운 측면 조명")
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(SeaGlassTheme.mutedInk)
 
@@ -153,9 +161,9 @@ private struct CaptureScreen: View {
     var body: some View {
         VStack(spacing: 18) {
             ScreenHeader(
-                eyebrow: "1 · 펼쳐서 촬영",
-                title: "바다유리를 서로 떨어뜨려 놓아 주세요",
-                detail: "설정한 \(model.configuration.expectedPieceCount)개를 점선 안에 서로 떨어뜨려 놓고, iPad와 측정 매트가 평행하도록 잠시 멈춰 주세요.",
+                eyebrow: "1 · 책상 위에서 바로 측정",
+                title: "바다유리를 책상 위에 펼쳐 주세요",
+                detail: "설정한 \(model.configuration.expectedPieceCount)개를 서로 2 cm 이상 떨어뜨리고, 반사광이 한쪽 가장자리에 보이도록 iPad를 책상과 평행하게 잠시 멈춰 주세요.",
                 onBack: model.startOver
             )
 
@@ -169,22 +177,23 @@ private struct CaptureScreen: View {
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
 
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .stroke(.white, style: StrokeStyle(lineWidth: 4, dash: [14, 10]))
-                    .padding(52)
-                    .shadow(color: .black.opacity(0.35), radius: 3)
+                DeskScanningOverlay(
+                    reduceMotion: model.configuration.reduceMotion,
+                    isWorking: model.isWorking
+                )
+                .padding(50)
 
                 VStack {
                     HStack {
                         DemoModeBadge(title: model.captureService.sourceName)
                         Spacer()
-                        Label("서로 닿지 않게", systemImage: "arrow.left.and.right")
+                        Label("매트 불필요 · 서로 닿지 않게", systemImage: "arrow.left.and.right")
                             .font(.subheadline.weight(.bold))
                             .padding(10)
                             .background(.white.opacity(0.88), in: Capsule())
                     }
                     Spacer()
-                    Text("손을 치우고 매트가 화면 안에 모두 보이게 해 주세요")
+                    Text("손을 치우고 모든 바다유리가 파란 측정 영역 안에 보이게 해 주세요")
                         .font(.headline.weight(.bold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 18)
@@ -196,8 +205,8 @@ private struct CaptureScreen: View {
             .frame(maxHeight: .infinity)
 
             HStack(spacing: 16) {
-                Label("LiDAR: 평면·거리", systemImage: "sensor.tag.radiowaves.forward")
-                Label("RGB: 정밀 윤곽", systemImage: "camera.metering.matrix")
+                Label("LiDAR: 책상 평면·실제 크기", systemImage: "sensor.tag.radiowaves.forward")
+                Label("RGB: 투명도별 다중 윤곽", systemImage: "camera.metering.matrix")
                 Spacer()
                 if model.isWorking { ProgressView().controlSize(.large) }
                 Button {
@@ -219,7 +228,7 @@ private struct CaptureScreen: View {
 private struct DemoCapturePreview: View {
     var body: some View {
         ZStack {
-            LinearGradient(colors: [SeaGlassTheme.sand, .white], startPoint: .top, endPoint: .bottom)
+            LinearGradient(colors: [SeaGlassTheme.sand, .white], startPoint: .topLeading, endPoint: .bottomTrailing)
             ForEach(0..<7, id: \.self) { index in
                 let colors = SeaGlassColorToken.allCases
                 Capsule()
@@ -236,6 +245,40 @@ private struct DemoCapturePreview: View {
             }
             .foregroundStyle(SeaGlassTheme.oceanDark)
         }
+    }
+}
+
+private struct DeskScanningOverlay: View {
+    let reduceMotion: Bool
+    let isWorking: Bool
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
+            GeometryReader { proxy in
+                let time = context.date.timeIntervalSinceReferenceDate
+                let phase = reduceMotion ? 0.5 : (sin(time * (isWorking ? 2.4 : 1.15)) + 1) / 2
+                let scanY = 18 + CGFloat(phase) * max(1, proxy.size.height - 36)
+
+                ZStack(alignment: .top) {
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .stroke(
+                            .white.opacity(0.92),
+                            style: StrokeStyle(lineWidth: 3, dash: [12, 8])
+                        )
+                        .shadow(color: SeaGlassTheme.electricBlue.opacity(0.75), radius: 7)
+
+                    LinearGradient(
+                        colors: [.clear, SeaGlassTheme.electricBlue.opacity(0.22), .clear],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    .frame(height: isWorking ? 5 : 3)
+                    .offset(y: scanY)
+                    .shadow(color: .white.opacity(0.9), radius: 5)
+                }
+            }
+        }
+        .accessibilityHidden(true)
     }
 }
 
@@ -334,10 +377,58 @@ private struct PieceReviewCard: View {
             }
             .foregroundStyle(SeaGlassTheme.ink)
             .padding(14)
-            .background(.white.opacity(0.94), in: RoundedRectangle(cornerRadius: 20))
+            .background(.white.opacity(0.94), in: RoundedRectangle(cornerRadius: 16))
+            .overlay {
+                RoundedRectangle(cornerRadius: 16)
+                    .stroke(
+                        piece.isIncluded ? SeaGlassTheme.ocean.opacity(0.42) : SeaGlassTheme.line,
+                        lineWidth: piece.isIncluded ? 1.5 : 1
+                    )
+            }
         }
         .buttonStyle(.plain)
+        .scaleEffect(piece.isIncluded ? 1 : 0.985)
+        .animation(.spring(response: 0.28, dampingFraction: 0.82), value: piece.isIncluded)
         .accessibilityLabel("\(piece.label), \(piece.isIncluded ? "포함" : "제외")")
+    }
+}
+
+private struct AlgorithmPulseView: View {
+    let progress: Double
+    let reduceMotion: Bool
+
+    private let labels = ["NFP", "A ⊕ (−B)", "배치 검증"]
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: reduceMotion)) { context in
+            let time = context.date.timeIntervalSinceReferenceDate
+            let pulse = reduceMotion ? 0.0 : (sin(time * 3.2) + 1) / 2
+            let activeIndex = min(labels.count - 1, Int(progress * Double(labels.count)))
+
+            HStack(spacing: 8) {
+                ForEach(labels.indices, id: \.self) { index in
+                    Text(labels[index])
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(index <= activeIndex ? .white : SeaGlassTheme.mutedInk)
+                        .frame(maxWidth: .infinity, minHeight: 38)
+                        .background(
+                            index <= activeIndex
+                                ? SeaGlassTheme.ocean
+                                : SeaGlassTheme.sand,
+                            in: RoundedRectangle(cornerRadius: 10)
+                        )
+                        .scaleEffect(index == activeIndex ? 1 + CGFloat(pulse) * 0.025 : 1)
+
+                    if index < labels.count - 1 {
+                        Image(systemName: "chevron.right")
+                            .font(.caption.bold())
+                            .foregroundStyle(SeaGlassTheme.ocean.opacity(0.55))
+                    }
+                }
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("NFP, 민코프스키 합, 배치 검증 진행 단계")
     }
 }
 
@@ -361,13 +452,18 @@ private struct SolvingScreen: View {
                     pieces: model.includedPieces,
                     placements: snapshot.placements,
                     frameSize: model.configuration.frameSize,
-                    edgeMargin: model.configuration.edgeMargin
+                    edgeMargin: model.configuration.edgeMargin,
+                    reduceMotion: model.configuration.reduceMotion
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 VStack(alignment: .leading, spacing: 18) {
                     Text("실제 탐색 진행")
                         .font(.title2.weight(.black))
+                    AlgorithmPulseView(
+                        progress: snapshot.progress,
+                        reduceMotion: model.configuration.reduceMotion
+                    )
                     ProgressView(value: snapshot.progress)
                         .tint(SeaGlassTheme.ocean)
                         .scaleEffect(x: 1, y: 2, anchor: .center)
@@ -376,7 +472,7 @@ private struct SolvingScreen: View {
                     MetricChip(icon: "checkmark.seal", title: "현재 배치", value: "\(snapshot.placements.count)/\(model.includedPieces.count)개")
 
                     Divider()
-                    Label("NFP = A ⊕ (−B)", systemImage: "function")
+                    Label("NFP = A ⊕ (−B)", systemImage: "point.3.filled.connected.trianglepath.dotted")
                         .font(.title3.weight(.black))
                         .foregroundStyle(SeaGlassTheme.oceanDark)
                     Text("한 도형과 원점 대칭한 다른 도형의 민코프스키 합을 만들면, 두 도형이 겹치는 상대 위치의 영역을 알 수 있어요.")
@@ -419,7 +515,8 @@ private struct ResultScreen: View {
                     placements: placements,
                     frameSize: model.configuration.frameSize,
                     edgeMargin: model.configuration.edgeMargin,
-                    showsSequenceNumbers: true
+                    showsSequenceNumbers: true,
+                    reduceMotion: model.configuration.reduceMotion
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -539,7 +636,7 @@ private struct SettingsScreen: View {
 
                 Text("측정 안내")
                     .font(.headline)
-                Text("LiDAR는 측정 매트의 평면과 실제 단위를 복원하고, RGB 영상은 바다유리의 정밀 윤곽을 찾습니다. 행사 전 규격 시험편으로 오차를 확인해 여백을 조정하세요.")
+                Text("LiDAR는 책상 평면과 실제 단위를 복원하고, RGB 영상은 밝고 어두운 윤곽 및 굴절 가장자리를 여러 번 분석합니다. 측정 매트는 필요하지 않습니다. 무늬가 적은 책상에서 조각을 서로 떨어뜨리고, 행사 전 규격 시험편으로 오차를 확인해 여백을 조정하세요.")
 
                 Divider()
 
@@ -548,6 +645,7 @@ private struct SettingsScreen: View {
                 }
             }
             .navigationTitle("운영 설정")
+            .tint(SeaGlassTheme.ocean)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("완료") { dismiss() }

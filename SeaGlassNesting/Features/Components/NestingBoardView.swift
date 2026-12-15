@@ -69,6 +69,7 @@ struct NestingBoardView: View {
     let edgeMargin: Double
     var showsSequenceNumbers = false
     var showsGrid = true
+    var reduceMotion = false
 
     var body: some View {
         GeometryReader { proxy in
@@ -85,7 +86,14 @@ struct NestingBoardView: View {
 
             ZStack(alignment: .topLeading) {
                 Circle()
-                    .fill(Color.white.opacity(0.72))
+                    .fill(
+                        RadialGradient(
+                            colors: [.white.opacity(0.98), SeaGlassTheme.foam.opacity(0.9)],
+                            center: .center,
+                            startRadius: 20,
+                            endRadius: max(120, boardDiameter * 0.58)
+                        )
+                    )
                     .overlay {
                         if showsGrid {
                             BoardGrid()
@@ -122,12 +130,21 @@ struct NestingBoardView: View {
                                 x: originX + CGFloat(placement.originX + layoutSize.width / 2) * scale,
                                 y: originY + CGFloat(placement.originY + layoutSize.height / 2) * scale
                             )
+                            .transition(.opacity.combined(with: .scale(scale: 0.86)))
                     }
                 }
             }
             .clipped()
+            .animation(
+                reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.82),
+                value: placements
+            )
         }
-        .background(SeaGlassTheme.sand.opacity(0.54), in: RoundedRectangle(cornerRadius: 30, style: .continuous))
+        .background(SeaGlassTheme.sand.opacity(0.72), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .stroke(SeaGlassTheme.line.opacity(0.85), lineWidth: 1)
+        }
         .overlay(alignment: .bottomTrailing) {
             Text("지름 \(Int(min(frameSize.width, frameSize.height))) mm")
                 .font(.caption.weight(.bold))

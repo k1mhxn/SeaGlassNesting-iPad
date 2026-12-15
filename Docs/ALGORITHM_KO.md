@@ -2,11 +2,12 @@
 
 ## 측정
 
-1. `ARWorldTrackingConfiguration`에 수평면 검출과 `sceneDepth`를 켭니다.
+1. `ARWorldTrackingConfiguration`에 수평면 검출과 `smoothedSceneDepth`(미지원 시 `sceneDepth`)를 켭니다.
 2. 같은 `ARFrame`의 RGB 영상, 카메라 자세, 깊이 품질을 사용합니다.
-3. Vision의 `VNDetectContoursRequest`로 중앙 측정 영역의 외곽선을 찾습니다.
-4. 화면 좌표를 `ARCamera.unprojectPoint`로 LiDAR가 추적한 수평면에 투영합니다.
-5. 평면 로컬 좌표를 1,000배 해 mm 단위 다각형으로 만듭니다.
+3. 가장 가까운 수평면과 ARKit의 테이블 분류를 우선해 바닥이 아닌 책상 평면을 고릅니다.
+4. Vision의 `VNDetectContoursRequest`를 밝기 방향·대비·굴절 가장자리별로 반복하고, 겹치는 결과를 합쳐 투명·반투명·불투명 윤곽 후보를 찾습니다.
+5. 화면 좌표를 `ARCamera.unprojectPoint`로 LiDAR가 추적한 책상 평면에 투영합니다.
+6. 평면 로컬 좌표를 1,000배 해 mm 단위 다각형으로 만듭니다.
 
 ## NFP
 
