@@ -3,6 +3,28 @@ import XCTest
 @testable import SeaGlassNesting
 
 final class NestingTests: XCTestCase {
+    @MainActor
+    func testEveryParticipantReentersTheIntroBeforeCapture() {
+        let model = ExperienceModel(
+            configuration: .default,
+            captureService: DemoCaptureService(),
+            nestingService: CoreNestingService()
+        )
+
+        model.beginDemoExperience()
+        XCTAssertEqual(model.step, .intro)
+
+        model.finishIntro()
+        XCTAssertEqual(model.step, .capture)
+        XCTAssertTrue(model.captureService.isDemo)
+
+        model.startOver()
+        XCTAssertEqual(model.step, .welcome)
+
+        model.beginDemoExperience()
+        XCTAssertEqual(model.step, .intro)
+    }
+
     func testSolverPlacesTwoSquaresWithoutOverlap() async throws {
         let square = Polygon2D(vertices: [
             Vec2(x: 0, y: 0),

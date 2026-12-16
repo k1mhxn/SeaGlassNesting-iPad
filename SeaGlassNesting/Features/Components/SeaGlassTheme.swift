@@ -214,6 +214,7 @@ struct MetricChip: View {
                 Text(value)
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(SeaGlassTheme.ink)
+                    .contentTransition(.numericText())
             }
         }
         .padding(.horizontal, 14)

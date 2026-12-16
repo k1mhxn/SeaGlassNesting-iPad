@@ -18,6 +18,7 @@ final class ExperienceModel: ObservableObject {
     private(set) var nestingService: ExperienceNestingService
 
     private var solvingTask: Task<Void, Never>?
+    private var pendingDemoExperience = false
 
     init(
         configuration: ExperienceConfiguration = .load(),
@@ -52,16 +53,23 @@ final class ExperienceModel: ObservableObject {
     }
 
     func beginExperience() {
-        captureService = ARKitCaptureService()
-        nestingService = CoreNestingService()
         errorMessage = nil
-        step = .capture
+        pendingDemoExperience = false
+        step = .intro
     }
 
     func beginDemoExperience() {
-        captureService = DemoCaptureService()
-        nestingService = CoreNestingService()
         errorMessage = nil
+        pendingDemoExperience = true
+        step = .intro
+    }
+
+    func finishIntro() {
+        guard step == .intro else { return }
+        captureService = pendingDemoExperience
+            ? DemoCaptureService()
+            : ARKitCaptureService()
+        nestingService = CoreNestingService()
         step = .capture
     }
 
@@ -171,6 +179,7 @@ final class ExperienceModel: ObservableObject {
         recommendation = nil
         errorMessage = nil
         isWorking = false
+        pendingDemoExperience = false
         step = .welcome
     }
 }

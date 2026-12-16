@@ -78,7 +78,7 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
             }) else {
                 throw ExperienceServiceError.noContours
             }
-            return best.draft
+            return best.stabilizedDraft(using: successful)
         }.value
         pause()
         return draft
@@ -98,13 +98,14 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
         var captures: [ReadyCapture] = []
         var lastTimestamp = -Double.greatestFiniteMagnitude
 
-        for _ in 0..<45 {
+        for _ in 0..<70 {
             try Task.checkCancellation()
             if let frame = session.currentFrame,
                case .normal = frame.camera.trackingState,
                frame.timestamp > lastTimestamp + 0.025,
                let depth = frame.smoothedSceneDepth ?? frame.sceneDepth,
-               let deskPlane = Self.deskPlane(in: frame, depth: depth) {
+               let deskPlane = Self.deskPlane(in: frame, depth: depth),
+               Self.isMeasurementPoseAcceptable(frame: frame, plane: deskPlane.transform) {
                 captures.append(
                     ReadyCapture(
                         frame: frame,
@@ -114,7 +115,7 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
                     )
                 )
                 lastTimestamp = frame.timestamp
-                if captures.count == 3 { break }
+                if captures.count == 5 { break }
             }
             try await Task.sleep(nanoseconds: 70_000_000)
         }
@@ -136,17 +137,36 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
 
     private static func deskPlane(in frame: ARFrame, depth: ARDepthData) -> DeskPlane? {
         let lidarTransform = DepthDeskPlaneEstimator.estimate(frame: frame, depth: depth)
+        // The modal LiDAR desk height is synchronized with the exact RGB frame
+        // used for recognition. Prefer it over a persistent plane anchor whose
+        // vertical position may lag after the iPad or table moves.
+        if let lidarTransform {
+            return DeskPlane(transform: lidarTransform, source: "LiDAR 동기 평면")
+        }
         if let anchor = bestDeskPlane(in: frame) {
-            if let lidarTransform,
-               abs(anchor.transform.columns.3.y - lidarTransform.columns.3.y) > 0.04 {
-                return DeskPlane(transform: lidarTransform, source: "LiDAR 평면")
-            }
-            return DeskPlane(transform: anchor.transform, source: "ARKit+LiDAR 평면")
+            return DeskPlane(transform: anchor.transform, source: "ARKit 평면 보조")
         }
-        guard let lidarTransform else {
-            return nil
-        }
-        return DeskPlane(transform: lidarTransform, source: "LiDAR 평면")
+        return nil
+    }
+
+    /// Bad geometry should be rejected rather than returned as a confident but
+    /// wrong dimension. A near-overhead 35-70 cm pose is the repeatable region
+    /// for iPad Pro scene depth and keeps transparent-edge parallax small.
+    private static func isMeasurementPoseAcceptable(
+        frame: ARFrame,
+        plane: simd_float4x4
+    ) -> Bool {
+        let camera = frame.camera.transform
+        let cameraHeight = camera.columns.3.y - plane.columns.3.y
+        let forward = simd_normalize(-SIMD3<Float>(
+            camera.columns.2.x,
+            camera.columns.2.y,
+            camera.columns.2.z
+        ))
+        let downwardAlignment = simd_dot(forward, SIMD3<Float>(0, -1, 0))
+        return cameraHeight >= 0.30
+            && cameraHeight <= 0.80
+            && downwardAlignment >= 0.91
     }
 
     private static func bestDeskPlane(in frame: ARFrame) -> ARPlaneAnchor? {

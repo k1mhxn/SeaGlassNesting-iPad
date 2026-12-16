@@ -12,6 +12,8 @@ struct ExperienceRootView: View {
                 switch model.step {
                 case .welcome:
                     WelcomeScreen(model: model)
+                case .intro:
+                    ClubIntroScreen(model: model)
                 case .capture:
                     CaptureScreen(model: model)
                 case .review:
@@ -93,7 +95,7 @@ private struct WelcomeScreen: View {
                     Button {
                         model.beginExperience()
                     } label: {
-                        Label("AI·LiDAR 측정 시작", systemImage: "viewfinder.circle.fill")
+                        Label("체험 시작하기", systemImage: "play.fill")
                     }
                     .buttonStyle(PrimaryActionButtonStyle())
 
@@ -108,6 +110,10 @@ private struct WelcomeScreen: View {
                 Text("권장: LiDAR가 있는 iPad Pro 12.9형 5·6세대 · 무늬가 적은 책상 · 유리 사이 2 cm 이상 · 부드러운 측면 조명")
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(SeaGlassTheme.mutedInk)
+
+                Text("시작하면 6초 동안 수학체험부 인트로가 재생된 뒤 측정 화면으로 이동합니다.")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(SeaGlassTheme.oceanDark)
 
                 Spacer(minLength: 0)
             }
@@ -183,6 +189,11 @@ private struct CaptureScreen: View {
                 )
                 .padding(50)
 
+                if model.isWorking {
+                    SensorFusionToast(reduceMotion: model.configuration.reduceMotion)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
                 VStack {
                     HStack {
                         DemoModeBadge(title: model.captureService.sourceName)
@@ -203,6 +214,12 @@ private struct CaptureScreen: View {
                 .padding(22)
             }
             .frame(maxHeight: .infinity)
+            .animation(
+                model.configuration.reduceMotion
+                    ? nil
+                    : .spring(response: 0.38, dampingFraction: 0.84),
+                value: model.isWorking
+            )
 
             HStack(spacing: 16) {
                 Label("AI: 투명·반투명·불투명 색유리 분리", systemImage: "brain.head.profile")
@@ -262,10 +279,16 @@ private struct DeskScanningOverlay: View {
                 ZStack(alignment: .top) {
                     RoundedRectangle(cornerRadius: 22, style: .continuous)
                         .stroke(
-                            .white.opacity(0.92),
-                            style: StrokeStyle(lineWidth: 3, dash: [12, 8])
+                            .white.opacity(0.58),
+                            style: StrokeStyle(lineWidth: 1.5, dash: [10, 9])
                         )
-                        .shadow(color: SeaGlassTheme.electricBlue.opacity(0.75), radius: 7)
+
+                    ScanCornerMarks()
+                        .stroke(
+                            Color.white,
+                            style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round)
+                        )
+                        .shadow(color: SeaGlassTheme.electricBlue.opacity(0.72), radius: 8)
 
                     LinearGradient(
                         colors: [.clear, SeaGlassTheme.electricBlue.opacity(0.22), .clear],
@@ -273,12 +296,78 @@ private struct DeskScanningOverlay: View {
                         endPoint: .trailing
                     )
                     .frame(height: isWorking ? 5 : 3)
-                    .offset(y: scanY)
-                    .shadow(color: .white.opacity(0.9), radius: 5)
+                        .offset(y: scanY)
+                        .shadow(color: .white.opacity(0.9), radius: 5)
+
+                    if isWorking {
+                        RoundedRectangle(cornerRadius: 22, style: .continuous)
+                            .stroke(SeaGlassTheme.electricBlue.opacity(0.22), lineWidth: 10)
+                            .scaleEffect(0.985 + CGFloat(phase) * 0.015)
+                            .opacity(0.35 + phase * 0.35)
+                    }
                 }
             }
         }
         .accessibilityHidden(true)
+    }
+}
+
+private struct ScanCornerMarks: Shape {
+    func path(in rect: CGRect) -> Path {
+        let length = min(42, min(rect.width, rect.height) * 0.10)
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX, y: rect.minY + length))
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.minX + length, y: rect.minY))
+        path.move(to: CGPoint(x: rect.maxX - length, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY + length))
+        path.move(to: CGPoint(x: rect.maxX, y: rect.maxY - length))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.maxX - length, y: rect.maxY))
+        path.move(to: CGPoint(x: rect.minX + length, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY - length))
+        return path
+    }
+}
+
+private struct SensorFusionToast: View {
+    let reduceMotion: Bool
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 16.0, paused: reduceMotion)) { context in
+            let time = context.date.timeIntervalSinceReferenceDate
+            HStack(spacing: 12) {
+                HStack(spacing: 4) {
+                    ForEach(0..<3, id: \.self) { index in
+                        let wave = reduceMotion ? 0.5 : (sin(time * 4.2 - Double(index) * 0.8) + 1) / 2
+                        Circle()
+                            .fill(index == 0 ? SeaGlassTheme.electricBlue : Color.white)
+                            .frame(width: 7, height: 7)
+                            .scaleEffect(0.72 + CGFloat(wave) * 0.38)
+                            .opacity(0.55 + wave * 0.45)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("센서 융합 측정 중")
+                        .font(.subheadline.weight(.bold))
+                    Text("5개 프레임의 AI 외곽과 LiDAR 축척을 안정화합니다")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.76))
+                }
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .background(.black.opacity(0.72), in: Capsule())
+            .overlay {
+                Capsule().stroke(.white.opacity(0.14), lineWidth: 1)
+            }
+            .shadow(color: .black.opacity(0.24), radius: 18, y: 8)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("센서 융합 측정 중")
     }
 }
 
@@ -349,12 +438,15 @@ private struct ReviewScreen: View {
             }
             .frame(maxHeight: .infinity)
         }
+        .sensoryFeedback(.success, trigger: model.hasExpectedPieceCount)
     }
 }
 
 private struct PieceReviewCard: View {
     let piece: RecognizedSeaGlass
     let action: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
+    @State private var isPresented = false
 
     var body: some View {
         Button(action: action) {
@@ -389,6 +481,17 @@ private struct PieceReviewCard: View {
         .buttonStyle(.plain)
         .scaleEffect(piece.isIncluded ? 1 : 0.985)
         .animation(.spring(response: 0.28, dampingFraction: 0.82), value: piece.isIncluded)
+        .opacity(isPresented ? 1 : 0)
+        .offset(y: isPresented ? 0 : 12)
+        .onAppear {
+            guard !accessibilityReduceMotion else {
+                isPresented = true
+                return
+            }
+            withAnimation(.spring(response: 0.46, dampingFraction: 0.86)) {
+                isPresented = true
+            }
+        }
         .accessibilityLabel("\(piece.label), \(piece.isIncluded ? "포함" : "제외")")
     }
 }
@@ -569,7 +672,7 @@ private struct ResultScreen: View {
                             .foregroundStyle(SeaGlassTheme.mutedInk)
 
                         Button(action: model.startOver) {
-                            Label("다음 체험자", systemImage: "arrow.counterclockwise")
+                            Label("메인 화면으로 가기", systemImage: "house.fill")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(PrimaryActionButtonStyle())

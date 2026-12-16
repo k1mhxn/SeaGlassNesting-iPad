@@ -15,17 +15,63 @@ struct VisionSeaGlassAnalyzer {
         let draft: RecognitionDraft
         let averageConfidence: Double
         let sensorSupportedCount: Int
+        let imageCenters: [Vec2]
 
         func selectionScore(expectedCount: Int) -> Double {
             let count = draft.pieces.count
-            // Count is only a modest recall hint. It must never overpower mask
-            // confidence and invent extra pieces merely to match an operator
-            // setting that may not match a quick test scene.
-            let recallReward = Double(min(count, expectedCount)) * 0.07
-            let excessPenalty = Double(max(0, count - expectedCount)) * 0.16
-            return recallReward - excessPenalty
+            // The configured count chooses between already sensor-supported
+            // burst frames; it never manufactures a candidate to hit the target.
+            let exactCountBonus = count == expectedCount ? 0.32 : 0
+            let missingPenalty = Double(max(0, expectedCount - count)) * 0.13
+            let excessPenalty = Double(max(0, count - expectedCount)) * 0.22
+            return exactCountBonus - missingPenalty - excessPenalty
                 + averageConfidence
                 + Double(sensorSupportedCount) * 0.06
+        }
+
+        /// Keeps the sharpest frame's outline and replaces only its physical
+        /// dimensions with the median of spatially matched burst detections.
+        /// This removes single-frame depth/plane jitter without averaging two
+        /// neighboring pieces into one silhouette.
+        func stabilizedDraft(using analyses: [Analysis]) -> RecognitionDraft {
+            var pieces = draft.pieces
+            for index in pieces.indices where index < imageCenters.count {
+                let referenceCenter = imageCenters[index]
+                var widths: [Double] = []
+                var heights: [Double] = []
+                for analysis in analyses where analysis.draft.pieces.count == draft.pieces.count {
+                    guard let match = analysis.imageCenters.enumerated().min(by: {
+                        $0.element.distance(to: referenceCenter)
+                            < $1.element.distance(to: referenceCenter)
+                    }), match.element.distance(to: referenceCenter) <= 0.10,
+                    match.offset < analysis.draft.pieces.count else { continue }
+                    widths.append(analysis.draft.pieces[match.offset].size.width)
+                    heights.append(analysis.draft.pieces[match.offset].size.height)
+                }
+                if widths.isEmpty {
+                    widths = [pieces[index].size.width]
+                    heights = [pieces[index].size.height]
+                }
+                pieces[index].size = MillimeterSize(
+                    width: Self.median(widths),
+                    height: Self.median(heights)
+                )
+            }
+            return RecognitionDraft(
+                pieces: pieces,
+                measuredArea: draft.measuredArea,
+                capturedAt: draft.capturedAt,
+                sourceDescription: draft.sourceDescription + " · \(analyses.count)프레임 중앙값 안정화"
+            )
+        }
+
+        private static func median(_ values: [Double]) -> Double {
+            let sorted = values.sorted()
+            guard !sorted.isEmpty else { return 0 }
+            if sorted.count.isMultiple(of: 2) {
+                return (sorted[sorted.count / 2 - 1] + sorted[sorted.count / 2]) / 2
+            }
+            return sorted[sorted.count / 2]
         }
     }
 
@@ -41,6 +87,18 @@ struct VisionSeaGlassAnalyzer {
             case .lidarHeight: 0.96
             case .coloredGlass: 0.94
             case .refractedEdge: 0.62
+            }
+        }
+
+        /// Which sensor is allowed to define the final silhouette. Vision AI
+        /// and LiDAR support recognition, but the colored RGB boundary is the
+        /// sharpest source for a thin glass footprint.
+        var geometryPriority: Int {
+            switch self {
+            case .coloredGlass: 4
+            case .lidarHeight: 3
+            case .aiForeground: 2
+            case .refractedEdge: 1
             }
         }
     }
@@ -62,6 +120,14 @@ struct VisionSeaGlassAnalyzer {
 
         var isEdgeOnly: Bool {
             sources == [.refractedEdge]
+        }
+
+        var hasColoredBoundary: Bool {
+            sources.contains(.coloredGlass)
+        }
+
+        var hasIndependentPhysicalSupport: Bool {
+            sources.contains(.aiForeground) && sources.contains(.lidarHeight)
         }
 
         var selectionPriority: Double {
@@ -118,7 +184,7 @@ struct VisionSeaGlassAnalyzer {
         // Opaque and many translucent pieces produce a reliable positive height
         // above the desk. Transparent pieces may not, so this is supporting
         // evidence rather than a mandatory condition.
-        if let depth = frame.smoothedSceneDepth ?? frame.sceneDepth,
+        if let depth = frame.sceneDepth ?? frame.smoothedSceneDepth,
            let mask = DepthObjectMaskBuilder.makeMask(
                frame: frame,
                depth: depth,
@@ -152,14 +218,18 @@ struct VisionSeaGlassAnalyzer {
         guard !selected.isEmpty else { throw ExperienceServiceError.noContours }
 
         let colors = SeaGlassColorToken.allCases
-        var piecesWithConfidence: [(piece: RecognizedSeaGlass, confidence: Double, area: Double)] = []
+        var piecesWithConfidence: [(
+            piece: RecognizedSeaGlass,
+            confidence: Double,
+            area: Double,
+            imageCenter: Vec2
+        )] = []
         for (index, candidate) in selected.enumerated() {
-            let bounds = candidate.polygon.bounds
-            let outline = candidate.polygon.vertices.map {
-                NormalizedPoint(
-                    x: ($0.x - bounds.min.x) / max(0.001, bounds.width),
-                    y: ($0.y - bounds.min.y) / max(0.001, bounds.height)
-                )
+            // A screen-aligned bounding box inflates every rotated piece (a
+            // 50 x 15 mm strip can look almost square). Canonicalize the real
+            // metric polygon with its minimum-area oriented rectangle first.
+            guard let footprint = OrientedMetricFootprint(polygon: candidate.polygon) else {
+                continue
             }
             let sourceSupport = min(0.18, Double(candidate.sources.count - 1) * 0.07)
             let confidence = max(
@@ -170,15 +240,20 @@ struct VisionSeaGlassAnalyzer {
                 (
                     RecognizedSeaGlass(
                         label: "바다유리 \(index + 1)",
-                        size: MillimeterSize(width: bounds.width, height: bounds.height),
-                        outline: outline,
+                        size: footprint.size,
+                        outline: footprint.outline,
                         confidence: confidence,
                         color: colors[index % colors.count]
                     ),
                     confidence,
-                    candidate.polygon.area
+                    footprint.area,
+                    candidate.imageBounds.center
                 )
             )
+        }
+
+        guard !piecesWithConfidence.isEmpty else {
+            throw ExperienceServiceError.noContours
         }
 
         piecesWithConfidence.sort { $0.area > $1.area }
@@ -186,6 +261,7 @@ struct VisionSeaGlassAnalyzer {
             piecesWithConfidence[index].piece.label = "바다유리 \(index + 1)"
         }
         let pieces = piecesWithConfidence.map { $0.piece }
+        let imageCenters = piecesWithConfidence.map { $0.imageCenter }
         let averageConfidence = piecesWithConfidence.map { $0.confidence }.reduce(0, +)
             / Double(max(1, piecesWithConfidence.count))
         let aiCount = selected.filter { $0.sources.contains(.aiForeground) }.count
@@ -199,7 +275,8 @@ struct VisionSeaGlassAnalyzer {
                 sourceDescription: "목표 \(expectedPieceCount)개 · 온디바이스 AI \(aiCount)개 · \(planeSource) 실측 · LiDAR 품질 \(Int((depthQuality * 100).rounded()))% · 색상 센서융합"
             ),
             averageConfidence: averageConfidence,
-            sensorSupportedCount: sensorSupportedCount
+            sensorSupportedCount: sensorSupportedCount,
+            imageCenters: imageCenters
         )
     }
 
@@ -322,7 +399,14 @@ struct VisionSeaGlassAnalyzer {
         let current = candidates[index]
         var sources = current.sources
         sources.formUnion(candidate.sources)
-        let preferred = candidate.score > current.score ? candidate : current
+        let currentGeometryPriority = current.sources.map(\.geometryPriority).max() ?? 0
+        let candidateGeometryPriority = candidate.sources.map(\.geometryPriority).max() ?? 0
+        let preferred: Candidate
+        if candidateGeometryPriority != currentGeometryPriority {
+            preferred = candidateGeometryPriority > currentGeometryPriority ? candidate : current
+        } else {
+            preferred = candidate.score > current.score ? candidate : current
+        }
         candidates[index] = Candidate(
             polygon: preferred.polygon,
             imageBounds: preferred.imageBounds,
@@ -340,7 +424,9 @@ struct VisionSeaGlassAnalyzer {
         // allowed to create a piece by itself. It can only reinforce an AI,
         // color, or LiDAR candidate. This is what removes the former L-shaped
         // shadow/internal-edge false positives.
-        let pool = candidates.filter { !$0.isEdgeOnly }
+        let pool = candidates.filter {
+            !$0.isEdgeOnly && ($0.hasColoredBoundary || $0.hasIndependentPhysicalSupport)
+        }
             .sorted {
                 if abs($0.selectionPriority - $1.selectionPriority) > 0.025 {
                     return $0.selectionPriority > $1.selectionPriority
@@ -388,105 +474,217 @@ struct VisionSeaGlassAnalyzer {
     }
 }
 
+/// Expresses an arbitrary detected polygon in its own long/short-axis frame.
+/// This keeps the full concave outline used by NFP while reporting physical
+/// dimensions that do not change when the piece is rotated on the desk.
+private struct OrientedMetricFootprint {
+    let size: MillimeterSize
+    let outline: [NormalizedPoint]
+    let area: Double
+
+    init?(polygon: Polygon2D) {
+        let vertices = polygon.vertices
+        guard vertices.count >= 3 else { return nil }
+
+        struct Orientation {
+            let angle: Double
+            let minX: Double
+            let maxX: Double
+            let minY: Double
+            let maxY: Double
+
+            var width: Double { maxX - minX }
+            var height: Double { maxY - minY }
+            var area: Double { width * height }
+        }
+
+        var best: Orientation?
+        for index in vertices.indices {
+            let next = vertices[(index + 1) % vertices.count]
+            let current = vertices[index]
+            let dx = next.x - current.x
+            let dy = next.y - current.y
+            guard hypot(dx, dy) > 0.25 else { continue }
+            let angle = atan2(dy, dx)
+            let cosine = cos(angle)
+            let sine = sin(angle)
+            let rotated = vertices.map { point in
+                Vec2(
+                    x: point.x * cosine + point.y * sine,
+                    y: -point.x * sine + point.y * cosine
+                )
+            }
+            let bounds = BoundingBox2D(points: rotated)
+            let orientation = Orientation(
+                angle: angle,
+                minX: bounds.min.x,
+                maxX: bounds.max.x,
+                minY: bounds.min.y,
+                maxY: bounds.max.y
+            )
+            if best == nil || orientation.area < best!.area {
+                best = orientation
+            }
+        }
+
+        guard let best, best.width >= 3, best.height >= 3 else { return nil }
+        let cosine = cos(best.angle)
+        let sine = sin(best.angle)
+        let rotated = vertices.map { point in
+            Vec2(
+                x: point.x * cosine + point.y * sine,
+                y: -point.x * sine + point.y * cosine
+            )
+        }
+
+        let longSideIsX = best.width >= best.height
+        let width = longSideIsX ? best.width : best.height
+        let height = longSideIsX ? best.height : best.width
+        let normalized = rotated.map { point -> NormalizedPoint in
+            if longSideIsX {
+                return NormalizedPoint(
+                    x: (point.x - best.minX) / max(0.001, width),
+                    y: (point.y - best.minY) / max(0.001, height)
+                )
+            }
+            // Rotate another 90 degrees so width is always the physical long
+            // axis. Rotation preserves the original polygon topology.
+            return NormalizedPoint(
+                x: (point.y - best.minY) / max(0.001, width),
+                y: (best.maxX - point.x) / max(0.001, height)
+            )
+        }
+
+        guard normalized.allSatisfy({ point in
+            point.x.isFinite && point.y.isFinite
+                && point.x >= -0.01 && point.x <= 1.01
+                && point.y >= -0.01 && point.y <= 1.01
+        }) else { return nil }
+
+        self.size = MillimeterSize(width: width, height: height)
+        self.outline = normalized
+        self.area = polygon.area
+    }
+}
+
 private struct MetricProjection {
-    let frame: ARFrame
-    let interfaceOrientation: UIInterfaceOrientation
-    let viewportSize: CGSize
-    let planeTransform: simd_float4x4
-    let displayTransform: CGAffineTransform
-    let basisOrigin: SIMD3<Float>
-    let screenRightAxis: SIMD3<Float>
-    let screenDownAxis: SIMD3<Float>
-    let millimetersPerPointX: Double
-    let millimetersPerPointY: Double
+    let cameraTransform: simd_float4x4
+    let imageWidth: Double
+    let imageHeight: Double
+    let fx: Double
+    let fy: Double
+    let cx: Double
+    let cy: Double
+    let planeOrigin: SIMD3<Float>
+    let planeNormal: SIMD3<Float>
+    let planeXAxis: SIMD3<Float>
+    let planeYAxis: SIMD3<Float>
 
     init(
         frame: ARFrame,
         planeTransform: simd_float4x4,
-        interfaceOrientation: UIInterfaceOrientation,
-        viewportSize: CGSize
+        interfaceOrientation _: UIInterfaceOrientation,
+        viewportSize _: CGSize
     ) throws {
-        self.frame = frame
-        self.interfaceOrientation = interfaceOrientation
-        self.viewportSize = viewportSize
-        self.planeTransform = planeTransform
-        self.displayTransform = frame.displayTransform(
-            for: interfaceOrientation,
-            viewportSize: viewportSize
+        let bufferWidth = Double(CVPixelBufferGetWidth(frame.capturedImage))
+        let bufferHeight = Double(CVPixelBufferGetHeight(frame.capturedImage))
+        let calibrationWidth = max(1, Double(frame.camera.imageResolution.width))
+        let calibrationHeight = max(1, Double(frame.camera.imageResolution.height))
+        let scaleX = bufferWidth / calibrationWidth
+        let scaleY = bufferHeight / calibrationHeight
+        let intrinsics = frame.camera.intrinsics
+
+        let normal = SIMD3<Float>(
+            planeTransform.columns.1.x,
+            planeTransform.columns.1.y,
+            planeTransform.columns.1.z
         )
-
-        let center = CGPoint(x: viewportSize.width / 2, y: viewportSize.height / 2)
-        let offset = max(80, min(viewportSize.width, viewportSize.height) * 0.20)
-        guard
-            let origin = frame.camera.unprojectPoint(
-                center,
-                ontoPlane: planeTransform,
-                orientation: interfaceOrientation,
-                viewportSize: viewportSize
-            ),
-            let right = frame.camera.unprojectPoint(
-                CGPoint(x: center.x + offset, y: center.y),
-                ontoPlane: planeTransform,
-                orientation: interfaceOrientation,
-                viewportSize: viewportSize
-            ),
-            let down = frame.camera.unprojectPoint(
-                CGPoint(x: center.x, y: center.y + offset),
-                ontoPlane: planeTransform,
-                orientation: interfaceOrientation,
-                viewportSize: viewportSize
-            )
-        else {
+        let xAxis = SIMD3<Float>(
+            planeTransform.columns.0.x,
+            planeTransform.columns.0.y,
+            planeTransform.columns.0.z
+        )
+        let yAxis = SIMD3<Float>(
+            planeTransform.columns.2.x,
+            planeTransform.columns.2.y,
+            planeTransform.columns.2.z
+        )
+        guard bufferWidth > 1, bufferHeight > 1,
+              intrinsics.columns.0.x > 1, intrinsics.columns.1.y > 1,
+              simd_length_squared(normal) > 0.9,
+              simd_length_squared(xAxis) > 0.9,
+              simd_length_squared(yAxis) > 0.9 else {
             throw ExperienceServiceError.noStablePlane
         }
 
-        let rightVector = right - origin
-        guard simd_length_squared(rightVector) > 1e-8 else {
-            throw ExperienceServiceError.noStablePlane
-        }
-        let rightAxis = simd_normalize(rightVector)
-        let downVector = down - origin
-        let orthogonalDown = downVector - rightAxis * simd_dot(downVector, rightAxis)
-        guard simd_length_squared(orthogonalDown) > 1e-8 else {
-            throw ExperienceServiceError.noStablePlane
-        }
-
-        self.basisOrigin = origin
-        self.screenRightAxis = rightAxis
-        self.screenDownAxis = simd_normalize(orthogonalDown)
-        self.millimetersPerPointX = Double(simd_length(rightVector)) * 1_000 / Double(offset)
-        self.millimetersPerPointY = Double(simd_length(orthogonalDown)) * 1_000 / Double(offset)
+        self.cameraTransform = frame.camera.transform
+        self.imageWidth = bufferWidth
+        self.imageHeight = bufferHeight
+        self.fx = Double(intrinsics.columns.0.x) * scaleX
+        self.fy = Double(intrinsics.columns.1.y) * scaleY
+        self.cx = Double(intrinsics.columns.2.x) * scaleX
+        self.cy = Double(intrinsics.columns.2.y) * scaleY
+        self.planeOrigin = SIMD3<Float>(
+            planeTransform.columns.3.x,
+            planeTransform.columns.3.y,
+            planeTransform.columns.3.z
+        )
+        self.planeNormal = simd_normalize(normal)
+        self.planeXAxis = simd_normalize(xAxis)
+        self.planeYAxis = simd_normalize(yAxis)
     }
 
     var measuredArea: MillimeterSize {
-        MillimeterSize(
-            width: Double(viewportSize.width) * 0.89 * millimetersPerPointX,
-            height: Double(viewportSize.height) * 0.89 * millimetersPerPointY
-        )
+        let corners = [
+            CGPoint(x: 0.055, y: 0.055),
+            CGPoint(x: 0.945, y: 0.055),
+            CGPoint(x: 0.945, y: 0.945),
+            CGPoint(x: 0.055, y: 0.945)
+        ].compactMap(metricPoint)
+        guard corners.count == 4 else { return MillimeterSize(width: 0, height: 0) }
+        let bounds = BoundingBox2D(points: corners)
+        return MillimeterSize(width: bounds.width, height: bounds.height)
     }
 
     func metricPolygon(for visionPoints: [CGPoint]) -> Polygon2D? {
-        let metricPoints: [Vec2] = visionPoints.compactMap { point in
-            let normalizedImagePoint = CGPoint(x: point.x, y: 1 - point.y)
-            let normalizedViewPoint = normalizedImagePoint.applying(displayTransform)
-            let viewPoint = CGPoint(
-                x: normalizedViewPoint.x * viewportSize.width,
-                y: normalizedViewPoint.y * viewportSize.height
-            )
-            guard let worldPoint = frame.camera.unprojectPoint(
-                viewPoint,
-                ontoPlane: planeTransform,
-                orientation: interfaceOrientation,
-                viewportSize: viewportSize
-            ) else { return nil }
-            let offset = worldPoint - basisOrigin
-            return Vec2(
-                x: Double(simd_dot(offset, screenRightAxis)) * 1_000,
-                y: Double(simd_dot(offset, screenDownAxis)) * 1_000
-            )
-        }
+        let metricPoints = visionPoints.compactMap(metricPoint)
         guard metricPoints.count >= 3 else { return nil }
         return PolygonGeometry.cleaned(Polygon2D(vertices: metricPoints))
+    }
+
+    /// Converts a Vision normalized point (origin at lower-left) directly to a
+    /// calibrated camera ray and intersects that ray with the LiDAR desk plane.
+    /// No preview crop, UIKit point size, or display orientation participates.
+    private func metricPoint(_ point: CGPoint) -> Vec2? {
+        let pixelX = Double(point.x) * imageWidth
+        let pixelY = (1 - Double(point.y)) * imageHeight
+        let cameraRay = SIMD4<Float>(
+            Float((pixelX - cx) / fx),
+            Float(-(pixelY - cy) / fy),
+            -1,
+            0
+        )
+        let worldDirection4 = cameraTransform * cameraRay
+        let worldDirection = simd_normalize(SIMD3<Float>(
+            worldDirection4.x,
+            worldDirection4.y,
+            worldDirection4.z
+        ))
+        let cameraOrigin = SIMD3<Float>(
+            cameraTransform.columns.3.x,
+            cameraTransform.columns.3.y,
+            cameraTransform.columns.3.z
+        )
+        let denominator = simd_dot(worldDirection, planeNormal)
+        guard abs(denominator) > 1e-5 else { return nil }
+        let distance = simd_dot(planeOrigin - cameraOrigin, planeNormal) / denominator
+        guard distance.isFinite, distance > 0.05, distance < 2.0 else { return nil }
+        let worldPoint = cameraOrigin + worldDirection * distance
+        let offset = worldPoint - planeOrigin
+        return Vec2(
+            x: Double(simd_dot(offset, planeXAxis)) * 1_000,
+            y: Double(simd_dot(offset, planeYAxis)) * 1_000
+        )
     }
 }
 
@@ -894,10 +1092,11 @@ private enum PixelBufferFactory {
         ioSurfaceBacked: Bool
     ) -> CVPixelBuffer? {
         var buffer: CVPixelBuffer?
-        var attributes: [CFString: Any] = [
-            kCVPixelBufferCGImageCompatibilityKey: true,
-            kCVPixelBufferCGBitmapContextCompatibilityKey: true
-        ]
+        var attributes: [CFString: Any] = [:]
+        if pixelFormat == kCVPixelFormatType_32BGRA {
+            attributes[kCVPixelBufferCGImageCompatibilityKey] = true
+            attributes[kCVPixelBufferCGBitmapContextCompatibilityKey] = true
+        }
         if ioSurfaceBacked {
             attributes[kCVPixelBufferIOSurfacePropertiesKey] = [:] as [String: Any]
         }

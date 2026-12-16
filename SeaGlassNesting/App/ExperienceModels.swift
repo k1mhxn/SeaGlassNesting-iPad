@@ -213,6 +213,7 @@ struct ExperienceConfiguration: Codable, Equatable, Sendable {
 
 enum ExperienceStep: Equatable {
     case welcome
+    case intro
     case capture
     case review
     case solving
