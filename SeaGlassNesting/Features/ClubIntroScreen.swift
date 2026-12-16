@@ -22,7 +22,7 @@ struct ClubIntroScreen: View {
                     .foregroundStyle(SeaGlassTheme.oceanDark)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
-                    .background(SeaGlassTheme.sky.opacity(0.86), in: Capsule())
+                    .background(SeaGlassTheme.mint.opacity(0.86), in: Capsule())
             }
 
             ZStack {
