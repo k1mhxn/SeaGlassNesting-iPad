@@ -4,10 +4,13 @@
 
 1. `ARWorldTrackingConfiguration`에 수평면 검출과 `smoothedSceneDepth`(미지원 시 `sceneDepth`)를 켭니다.
 2. 같은 `ARFrame`의 RGB 영상, 카메라 자세, 깊이 품질을 사용합니다.
-3. 가장 가까운 수평면과 ARKit의 테이블 분류를 우선해 바닥이 아닌 책상 평면을 고릅니다.
-4. Vision의 `VNDetectContoursRequest`를 밝기 방향·대비·굴절 가장자리별로 반복하고, 겹치는 결과를 합쳐 투명·반투명·불투명 윤곽 후보를 찾습니다.
-5. 화면 좌표를 `ARCamera.unprojectPoint`로 LiDAR가 추적한 책상 평면에 투영합니다.
-6. 평면 로컬 좌표를 1,000배 해 mm 단위 다각형으로 만듭니다.
+3. 가까운 수평면 중 책상 후보를 고릅니다. 앵커가 없거나 LiDAR 높이와 맞지 않으면 깊이점의 세계 좌표 Y 최빈 구간으로 책상 높이를 직접 복원합니다.
+4. `VNGenerateForegroundInstanceMaskRequest` 온디바이스 AI로 눈에 띄는 전경 물체를 인스턴스별로 분리합니다.
+5. 색이 있는 유리라는 운영 조건을 이용해 RGB 배경색 잔차 마스크를 만들고, LiDAR 높이 마스크 및 굴절 경계와 합칩니다. 무채색 그림자와 책상 얼룩, 단독 L자 경계는 조각으로 채택하지 않습니다.
+6. 화면 좌표를 `ARCamera.unprojectPoint`로 복원한 책상 평면에 투영합니다.
+7. 평면 로컬 좌표를 1,000배 해 mm 단위 다각형으로 만듭니다.
+
+AI는 이 인식 단계에만 사용합니다. 아래 NFP·민코프스키 합·최종 직접 교차 검사는 학습 모델이나 생성형 AI를 사용하지 않습니다.
 
 ## NFP
 

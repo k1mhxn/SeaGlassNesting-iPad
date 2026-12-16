@@ -10,7 +10,7 @@ import Vision
 
 @MainActor
 final class ARKitCaptureService: NSObject, ExperienceCaptureService {
-    let sourceName = "책상 직접 인식 · LiDAR + RGB"
+    let sourceName = "온디바이스 AI 인식 · LiDAR 실측"
     let isDemo = false
     let session = ARSession()
 
@@ -50,46 +50,76 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
 
     func capture(configuration: ExperienceConfiguration) async throws -> RecognitionDraft {
         try await prepare()
-        let (frame, plane) = try await captureReadyFrame()
-        guard let depth = frame.smoothedSceneDepth ?? frame.sceneDepth else {
-            throw ExperienceServiceError.trackingNotReady
-        }
-
+        let captures = try await captureReadyFrames()
         let orientation = Self.interfaceOrientation
-        let quality = DepthQualityEvaluator.evaluate(depth)
         let viewport = viewportSize
         let expectedCount = configuration.expectedPieceCount
-        let planeTransform = plane.transform
         let draft = try await Task.detached(priority: .userInitiated) {
-            try VisionSeaGlassAnalyzer().analyze(
-                frame: frame,
-                planeTransform: planeTransform,
-                interfaceOrientation: orientation,
-                viewportSize: viewport,
-                depthQuality: quality,
-                expectedPieceCount: expectedCount,
-                maximumPieceCount: min(20, expectedCount + 4)
-            )
+            var successful: [VisionSeaGlassAnalyzer.Analysis] = []
+            for capture in captures {
+                try Task.checkCancellation()
+                if let analysis = try? VisionSeaGlassAnalyzer().analyze(
+                    frame: capture.frame,
+                    planeTransform: capture.planeTransform,
+                    interfaceOrientation: orientation,
+                    viewportSize: viewport,
+                    depthQuality: capture.depthQuality,
+                    expectedPieceCount: expectedCount,
+                    maximumPieceCount: min(20, expectedCount + 4),
+                    planeSource: capture.planeSource
+                ) {
+                    successful.append(analysis)
+                }
+            }
+
+            guard let best = successful.max(by: { lhs, rhs in
+                lhs.selectionScore(expectedCount: expectedCount)
+                    < rhs.selectionScore(expectedCount: expectedCount)
+            }) else {
+                throw ExperienceServiceError.noContours
+            }
+            return best.draft
         }.value
         pause()
         return draft
     }
 
-    /// Waits briefly for a normal-tracking frame and deliberately prefers the
-    /// nearby horizontal surface. This avoids using a large floor anchor when
-    /// the sea glass is actually spread on a desk above it.
-    private func captureReadyFrame() async throws -> (ARFrame, ARPlaneAnchor) {
-        for _ in 0..<24 {
+    private struct ReadyCapture {
+        let frame: ARFrame
+        let planeTransform: simd_float4x4
+        let planeSource: String
+        let depthQuality: Double
+    }
+
+    /// Captures a short burst. An ARPlaneAnchor is useful when available, but is
+    /// not required: the fallback estimates the horizontal desk height directly
+    /// from LiDAR points in gravity-aligned world space.
+    private func captureReadyFrames() async throws -> [ReadyCapture] {
+        var captures: [ReadyCapture] = []
+        var lastTimestamp = -Double.greatestFiniteMagnitude
+
+        for _ in 0..<45 {
             try Task.checkCancellation()
             if let frame = session.currentFrame,
                case .normal = frame.camera.trackingState,
-               (frame.smoothedSceneDepth ?? frame.sceneDepth) != nil,
-               let plane = Self.bestDeskPlane(in: frame) {
-                return (frame, plane)
+               frame.timestamp > lastTimestamp + 0.025,
+               let depth = frame.smoothedSceneDepth ?? frame.sceneDepth,
+               let deskPlane = Self.deskPlane(in: frame, depth: depth) {
+                captures.append(
+                    ReadyCapture(
+                        frame: frame,
+                        planeTransform: deskPlane.transform,
+                        planeSource: deskPlane.source,
+                        depthQuality: DepthQualityEvaluator.evaluate(depth)
+                    )
+                )
+                lastTimestamp = frame.timestamp
+                if captures.count == 3 { break }
             }
-            try await Task.sleep(nanoseconds: 80_000_000)
+            try await Task.sleep(nanoseconds: 70_000_000)
         }
 
+        if !captures.isEmpty { return captures }
         guard let frame = session.currentFrame else {
             throw ExperienceServiceError.captureUnavailable
         }
@@ -97,6 +127,26 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
             throw ExperienceServiceError.trackingNotReady
         }
         throw ExperienceServiceError.noStablePlane
+    }
+
+    private struct DeskPlane {
+        let transform: simd_float4x4
+        let source: String
+    }
+
+    private static func deskPlane(in frame: ARFrame, depth: ARDepthData) -> DeskPlane? {
+        let lidarTransform = DepthDeskPlaneEstimator.estimate(frame: frame, depth: depth)
+        if let anchor = bestDeskPlane(in: frame) {
+            if let lidarTransform,
+               abs(anchor.transform.columns.3.y - lidarTransform.columns.3.y) > 0.04 {
+                return DeskPlane(transform: lidarTransform, source: "LiDAR 평면")
+            }
+            return DeskPlane(transform: anchor.transform, source: "ARKit+LiDAR 평면")
+        }
+        guard let lidarTransform else {
+            return nil
+        }
+        return DeskPlane(transform: lidarTransform, source: "LiDAR 평면")
     }
 
     private static func bestDeskPlane(in frame: ARFrame) -> ARPlaneAnchor? {
@@ -188,6 +238,95 @@ struct ARCameraPreview: UIViewRepresentable {
     }
 }
 
+private enum DepthDeskPlaneEstimator {
+    /// ARKit world space is gravity aligned, so a horizontal desk has an almost
+    /// constant world-space Y value. The modal LiDAR height is robust to the
+    /// smaller number of returns from objects sitting above that desk.
+    static func estimate(frame: ARFrame, depth: ARDepthData) -> simd_float4x4? {
+        let map = depth.depthMap
+        guard CVPixelBufferGetPixelFormatType(map) == kCVPixelFormatType_DepthFloat32 else {
+            return nil
+        }
+
+        CVPixelBufferLockBaseAddress(map, .readOnly)
+        let confidenceMap = depth.confidenceMap
+        if let confidenceMap {
+            CVPixelBufferLockBaseAddress(confidenceMap, .readOnly)
+        }
+        defer {
+            if let confidenceMap {
+                CVPixelBufferUnlockBaseAddress(confidenceMap, .readOnly)
+            }
+            CVPixelBufferUnlockBaseAddress(map, .readOnly)
+        }
+
+        guard let depthBase = CVPixelBufferGetBaseAddress(map) else { return nil }
+        let width = CVPixelBufferGetWidth(map)
+        let height = CVPixelBufferGetHeight(map)
+        let depthStride = CVPixelBufferGetBytesPerRow(map) / MemoryLayout<Float32>.stride
+        let depthPixels = depthBase.assumingMemoryBound(to: Float32.self)
+
+        let imageWidth = Float(CVPixelBufferGetWidth(frame.capturedImage))
+        let imageHeight = Float(CVPixelBufferGetHeight(frame.capturedImage))
+        let scaleX = Float(width) / imageWidth
+        let scaleY = Float(height) / imageHeight
+        let intrinsics = frame.camera.intrinsics
+        let fx = intrinsics.columns.0.x * scaleX
+        let fy = intrinsics.columns.1.y * scaleY
+        let cx = intrinsics.columns.2.x * scaleX
+        let cy = intrinsics.columns.2.y * scaleY
+        guard fx > 1, fy > 1 else { return nil }
+
+        let confidenceBase = confidenceMap.flatMap { CVPixelBufferGetBaseAddress($0) }
+        let confidencePixels = confidenceBase?.assumingMemoryBound(to: UInt8.self)
+        let confidenceStride = confidenceMap.map { CVPixelBufferGetBytesPerRow($0) } ?? 0
+
+        var heights: [Float] = []
+        heights.reserveCapacity(2_000)
+        let xRange = (width / 10)..<(width * 9 / 10)
+        let yRange = (height / 10)..<(height * 9 / 10)
+        let step = max(2, min(width, height) / 70)
+
+        for y in stride(from: yRange.lowerBound, to: yRange.upperBound, by: step) {
+            for x in stride(from: xRange.lowerBound, to: xRange.upperBound, by: step) {
+                if let confidencePixels,
+                   confidencePixels[y * confidenceStride + x] < UInt8(ARConfidenceLevel.medium.rawValue) {
+                    continue
+                }
+                let value = depthPixels[y * depthStride + x]
+                guard value.isFinite, value >= 0.22, value <= 1.60 else { continue }
+
+                let cameraPoint = SIMD4<Float>(
+                    (Float(x) - cx) / fx * value,
+                    -(Float(y) - cy) / fy * value,
+                    -value,
+                    1
+                )
+                let worldPoint = frame.camera.transform * cameraPoint
+                heights.append(worldPoint.y)
+            }
+        }
+
+        guard heights.count >= 80 else { return nil }
+        let binWidth: Float = 0.004
+        var bins: [Int: Int] = [:]
+        for height in heights {
+            bins[Int((height / binWidth).rounded()), default: 0] += 1
+        }
+        guard let modalBin = bins.max(by: { $0.value < $1.value })?.key else { return nil }
+        let modalHeight = Float(modalBin) * binWidth
+        let inliers = heights.filter { abs($0 - modalHeight) <= 0.012 }
+        guard Double(inliers.count) / Double(heights.count) >= 0.42 else { return nil }
+
+        let sorted = inliers.sorted()
+        let deskHeight = sorted[sorted.count / 2]
+        let cameraPosition = frame.camera.transform.columns.3
+        var transform = matrix_identity_float4x4
+        transform.columns.3 = SIMD4<Float>(cameraPosition.x, deskHeight, cameraPosition.z, 1)
+        return transform
+    }
+}
+
 private enum DepthQualityEvaluator {
     static func evaluate(_ data: ARDepthData) -> Double {
         let depthRatio = validDepthRatio(data.depthMap)
@@ -240,7 +379,9 @@ private enum DepthQualityEvaluator {
     }
 }
 
-private struct VisionSeaGlassAnalyzer {
+/// Kept temporarily as a conservative fallback implementation while the
+/// sensor-fusion recognizer in SeaGlassVisionRecognizer.swift is validated.
+private struct LegacyVisionSeaGlassAnalyzer {
     private struct ContourPass {
         let image: CIImage
         let contrast: Float

@@ -77,7 +77,7 @@ private struct WelcomeScreen: View {
                     .font(.system(size: 48, weight: .black, design: .default))
                     .foregroundStyle(SeaGlassTheme.ink)
                     .minimumScaleFactor(0.75)
-                Text("측정 매트 없이 책상 평면을 LiDAR로 실측하고, RGB 다중 윤곽 분석으로 찾은 바다유리를 원형 틀 안에 겹치지 않게 배치합니다.")
+                Text("측정 매트 없이 온디바이스 AI로 색이 있는 바다유리를 찾고, LiDAR로 실측한 뒤 NFP와 민코프스키 합으로 원형 틀 안에 배치합니다.")
                     .font(.title3)
                     .foregroundStyle(SeaGlassTheme.mutedInk)
                     .fixedSize(horizontal: false, vertical: true)
@@ -93,7 +93,7 @@ private struct WelcomeScreen: View {
                     Button {
                         model.beginExperience()
                     } label: {
-                        Label("책상 위 LiDAR 체험 시작", systemImage: "viewfinder.circle.fill")
+                        Label("AI·LiDAR 측정 시작", systemImage: "viewfinder.circle.fill")
                     }
                     .buttonStyle(PrimaryActionButtonStyle())
 
@@ -163,7 +163,7 @@ private struct CaptureScreen: View {
             ScreenHeader(
                 eyebrow: "1 · 책상 위에서 바로 측정",
                 title: "바다유리를 책상 위에 펼쳐 주세요",
-                detail: "설정한 \(model.configuration.expectedPieceCount)개를 서로 2 cm 이상 떨어뜨리고, 반사광이 한쪽 가장자리에 보이도록 iPad를 책상과 평행하게 잠시 멈춰 주세요.",
+                detail: "색이 있는 \(model.configuration.expectedPieceCount)개를 서로 2 cm 이상 떨어뜨리고, iPad를 책상 위 35~70 cm에서 평행하게 1초간 멈춰 주세요.",
                 onBack: model.startOver
             )
 
@@ -205,8 +205,8 @@ private struct CaptureScreen: View {
             .frame(maxHeight: .infinity)
 
             HStack(spacing: 16) {
+                Label("AI: 투명·반투명·불투명 색유리 분리", systemImage: "brain.head.profile")
                 Label("LiDAR: 책상 평면·실제 크기", systemImage: "sensor.tag.radiowaves.forward")
-                Label("RGB: 투명도별 다중 윤곽", systemImage: "camera.metering.matrix")
                 Spacer()
                 if model.isWorking { ProgressView().controlSize(.large) }
                 Button {
@@ -636,7 +636,7 @@ private struct SettingsScreen: View {
 
                 Text("측정 안내")
                     .font(.headline)
-                Text("LiDAR는 책상 평면과 실제 단위를 복원하고, RGB 영상은 밝고 어두운 윤곽 및 굴절 가장자리를 여러 번 분석합니다. 측정 매트는 필요하지 않습니다. 무늬가 적은 책상에서 조각을 서로 떨어뜨리고, 행사 전 규격 시험편으로 오차를 확인해 여백을 조정하세요.")
+                Text("온디바이스 AI는 RGB 영상에서 색이 있는 투명·반투명·불투명 바다유리 인스턴스만 분리하고, LiDAR는 책상 평면과 실제 단위를 복원합니다. 촬영 영상은 외부 서버로 전송하지 않습니다. 배치 단계는 AI가 아니라 NFP와 민코프스키 합으로 충돌을 판정합니다.")
 
                 Divider()
 
