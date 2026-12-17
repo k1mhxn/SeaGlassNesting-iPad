@@ -65,6 +65,38 @@ struct VisionSeaGlassAnalyzer {
             )
         }
 
+        /// Rejects a burst when the same physical edge does not reproduce at
+        /// nearly the same metric size. Returning a confident-looking number
+        /// from a moving camera or a bad reflective-depth frame is worse than
+        /// asking the visitor to hold the iPad still and capture again.
+        func hasStableDimensions(
+            using analyses: [Analysis],
+            minimumObservations: Int = 4,
+            maximumRelativeMAD: Double = 0.035
+        ) -> Bool {
+            guard analyses.count >= minimumObservations else { return false }
+            for index in draft.pieces.indices where index < imageCenters.count {
+                let referenceCenter = imageCenters[index]
+                var widths: [Double] = []
+                var heights: [Double] = []
+                for analysis in analyses where analysis.draft.pieces.count == draft.pieces.count {
+                    guard let match = analysis.imageCenters.enumerated().min(by: {
+                        $0.element.distance(to: referenceCenter)
+                            < $1.element.distance(to: referenceCenter)
+                    }), match.element.distance(to: referenceCenter) <= 0.075,
+                    match.offset < analysis.draft.pieces.count else { continue }
+                    widths.append(analysis.draft.pieces[match.offset].size.width)
+                    heights.append(analysis.draft.pieces[match.offset].size.height)
+                }
+                guard widths.count >= minimumObservations,
+                      Self.relativeMAD(widths) <= maximumRelativeMAD,
+                      Self.relativeMAD(heights) <= maximumRelativeMAD else {
+                    return false
+                }
+            }
+            return true
+        }
+
         private static func median(_ values: [Double]) -> Double {
             let sorted = values.sorted()
             guard !sorted.isEmpty else { return 0 }
@@ -72,6 +104,12 @@ struct VisionSeaGlassAnalyzer {
                 return (sorted[sorted.count / 2 - 1] + sorted[sorted.count / 2]) / 2
             }
             return sorted[sorted.count / 2]
+        }
+
+        private static func relativeMAD(_ values: [Double]) -> Double {
+            let center = median(values)
+            guard center > 0 else { return .infinity }
+            return median(values.map { abs($0 - center) }) / center
         }
     }
 
@@ -90,9 +128,10 @@ struct VisionSeaGlassAnalyzer {
             }
         }
 
-        /// Which sensor is allowed to define the final silhouette. Vision AI
-        /// and LiDAR support recognition, but the colored RGB boundary is the
-        /// sharpest source for a thin glass footprint.
+        /// LiDAR establishes the metric desk plane and confirms object height;
+        /// the full-resolution colored boundary defines the final silhouette.
+        /// Scene depth is much lower resolution than RGB and must not enlarge a
+        /// thin edge through depth-grid dilation.
         var geometryPriority: Int {
             switch self {
             case .coloredGlass: 4
@@ -152,6 +191,7 @@ struct VisionSeaGlassAnalyzer {
             interfaceOrientation: interfaceOrientation,
             viewportSize: viewportSize
         )
+        let depth = frame.smoothedSceneDepth ?? frame.sceneDepth
 
         var candidates: [Candidate] = []
 
@@ -184,7 +224,7 @@ struct VisionSeaGlassAnalyzer {
         // Opaque and many translucent pieces produce a reliable positive height
         // above the desk. Transparent pieces may not, so this is supporting
         // evidence rather than a mandatory condition.
-        if let depth = frame.sceneDepth ?? frame.smoothedSceneDepth,
+        if let depth,
            let mask = DepthObjectMaskBuilder.makeMask(
                frame: frame,
                depth: depth,
@@ -331,7 +371,7 @@ struct VisionSeaGlassAnalyzer {
     ) {
         for contour in contours {
             guard contour.pointCount >= 4,
-                  let approximation = try? contour.polygonApproximation(epsilon: 0.006) else {
+                  let approximation = try? contour.polygonApproximation(epsilon: 0.0025) else {
                 continue
             }
             let visionPoints = approximation.normalizedPath.recognitionPoints
@@ -350,8 +390,11 @@ struct VisionSeaGlassAnalyzer {
                   imageCenter.x >= 0.075,
                   imageCenter.x <= 0.925,
                   imageCenter.y >= 0.075,
-                  imageCenter.y <= 0.925,
-                  let metricPolygon = projection.metricPolygon(for: visionPoints),
+                  imageCenter.y <= 0.925 else {
+                continue
+            }
+
+            guard let metricPolygon = projection.metricPolygon(for: visionPoints),
                   (try? metricPolygon.validated()) != nil else {
                 continue
             }
@@ -688,6 +731,189 @@ private struct MetricProjection {
     }
 }
 
+/// Projects an image contour with the synchronized LiDAR range at each point.
+/// This avoids extending an elevated glass edge down to the desk plane, which
+/// makes thick pieces appear too large. Neighboring depth samples are used only
+/// to recover the range at an edge; the original RGB contour ray is retained so
+/// the physical outline is not quantized to the low-resolution depth grid.
+private struct DepthMetricProjection {
+    let width: Int
+    let height: Int
+    let depths: [Float]
+    let confidences: [UInt8]?
+    let cameraTransform: simd_float4x4
+    let fx: Float
+    let fy: Float
+    let cx: Float
+    let cy: Float
+    let planeOrigin: SIMD3<Float>
+    let planeNormal: SIMD3<Float>
+    let planeXAxis: SIMD3<Float>
+    let planeYAxis: SIMD3<Float>
+
+    init?(frame: ARFrame, depth: ARDepthData, planeTransform: simd_float4x4) {
+        let map = depth.depthMap
+        guard CVPixelBufferGetPixelFormatType(map) == kCVPixelFormatType_DepthFloat32 else {
+            return nil
+        }
+
+        let mapWidth = CVPixelBufferGetWidth(map)
+        let mapHeight = CVPixelBufferGetHeight(map)
+        guard mapWidth > 8, mapHeight > 8 else { return nil }
+
+        CVPixelBufferLockBaseAddress(map, .readOnly)
+        guard let depthBase = CVPixelBufferGetBaseAddress(map) else {
+            CVPixelBufferUnlockBaseAddress(map, .readOnly)
+            return nil
+        }
+        let depthStride = CVPixelBufferGetBytesPerRow(map) / MemoryLayout<Float32>.stride
+        let depthPixels = depthBase.assumingMemoryBound(to: Float32.self)
+        var copiedDepths = Array(repeating: Float.nan, count: mapWidth * mapHeight)
+        for y in 0..<mapHeight {
+            for x in 0..<mapWidth {
+                copiedDepths[y * mapWidth + x] = depthPixels[y * depthStride + x]
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(map, .readOnly)
+
+        var copiedConfidences: [UInt8]?
+        if let confidenceMap = depth.confidenceMap,
+           CVPixelBufferGetWidth(confidenceMap) == mapWidth,
+           CVPixelBufferGetHeight(confidenceMap) == mapHeight {
+            CVPixelBufferLockBaseAddress(confidenceMap, .readOnly)
+            if let confidenceBase = CVPixelBufferGetBaseAddress(confidenceMap) {
+                let confidenceStride = CVPixelBufferGetBytesPerRow(confidenceMap)
+                let confidencePixels = confidenceBase.assumingMemoryBound(to: UInt8.self)
+                var values = Array(repeating: UInt8(0), count: mapWidth * mapHeight)
+                for y in 0..<mapHeight {
+                    for x in 0..<mapWidth {
+                        values[y * mapWidth + x] = confidencePixels[y * confidenceStride + x]
+                    }
+                }
+                copiedConfidences = values
+            }
+            CVPixelBufferUnlockBaseAddress(confidenceMap, .readOnly)
+        }
+
+        let imageWidth = Float(CVPixelBufferGetWidth(frame.capturedImage))
+        let imageHeight = Float(CVPixelBufferGetHeight(frame.capturedImage))
+        let scaleX = Float(mapWidth) / max(1, imageWidth)
+        let scaleY = Float(mapHeight) / max(1, imageHeight)
+        let intrinsics = frame.camera.intrinsics
+        let scaledFX = intrinsics.columns.0.x * scaleX
+        let scaledFY = intrinsics.columns.1.y * scaleY
+        guard scaledFX > 1, scaledFY > 1 else { return nil }
+
+        let normal = SIMD3<Float>(
+            planeTransform.columns.1.x,
+            planeTransform.columns.1.y,
+            planeTransform.columns.1.z
+        )
+        let xAxis = SIMD3<Float>(
+            planeTransform.columns.0.x,
+            planeTransform.columns.0.y,
+            planeTransform.columns.0.z
+        )
+        let yAxis = SIMD3<Float>(
+            planeTransform.columns.2.x,
+            planeTransform.columns.2.y,
+            planeTransform.columns.2.z
+        )
+        guard simd_length_squared(normal) > 0.9,
+              simd_length_squared(xAxis) > 0.9,
+              simd_length_squared(yAxis) > 0.9 else { return nil }
+
+        self.width = mapWidth
+        self.height = mapHeight
+        self.depths = copiedDepths
+        self.confidences = copiedConfidences
+        self.cameraTransform = frame.camera.transform
+        self.fx = scaledFX
+        self.fy = scaledFY
+        self.cx = intrinsics.columns.2.x * scaleX
+        self.cy = intrinsics.columns.2.y * scaleY
+        self.planeOrigin = SIMD3<Float>(
+            planeTransform.columns.3.x,
+            planeTransform.columns.3.y,
+            planeTransform.columns.3.z
+        )
+        self.planeNormal = simd_normalize(normal)
+        self.planeXAxis = simd_normalize(xAxis)
+        self.planeYAxis = simd_normalize(yAxis)
+    }
+
+    func metricPolygon(for visionPoints: [CGPoint]) -> Polygon2D? {
+        let projected = visionPoints.compactMap(metricPoint)
+        let required = max(3, Int(ceil(Double(visionPoints.count) * 0.70)))
+        guard projected.count >= required else { return nil }
+        return PolygonGeometry.cleaned(Polygon2D(vertices: projected))
+    }
+
+    private func metricPoint(_ point: CGPoint) -> Vec2? {
+        let pixelX = min(width - 1, max(0, Int((Double(point.x) * Double(width - 1)).rounded())))
+        let pixelY = min(height - 1, max(0, Int(((1 - Double(point.y)) * Double(height - 1)).rounded())))
+
+        var selectedDepth: Float?
+        var selectedDistance = Int.max
+        var selectedConfidence: UInt8 = 0
+
+        // The depth/RGB registration is normally exact. A two-pixel search is
+        // enough for a contour lying on the object/desk boundary without ever
+        // reaching a different piece (pieces are required to be 2 cm apart).
+        for dy in -2...2 {
+            for dx in -2...2 {
+                let x = pixelX + dx
+                let y = pixelY + dy
+                guard x >= 0, x < width, y >= 0, y < height else { continue }
+                let index = y * width + x
+                let confidence = confidences?[index] ?? UInt8(ARConfidenceLevel.high.rawValue)
+                guard confidence >= UInt8(ARConfidenceLevel.medium.rawValue) else { continue }
+                let value = depths[index]
+                guard value.isFinite, value >= 0.22, value <= 1.60 else { continue }
+
+                let sample = cameraPoint(x: Float(x), y: Float(y), depth: value)
+                let worldSample = cameraTransform * sample
+                let samplePosition = SIMD3<Float>(worldSample.x, worldSample.y, worldSample.z)
+                let heightAboveDesk = simd_dot(samplePosition - planeOrigin, planeNormal)
+                guard heightAboveDesk >= 0.0015, heightAboveDesk <= 0.060 else { continue }
+
+                let distance = dx * dx + dy * dy
+                if distance < selectedDistance
+                    || (distance == selectedDistance && confidence > selectedConfidence) {
+                    selectedDepth = value
+                    selectedDistance = distance
+                    selectedConfidence = confidence
+                }
+            }
+        }
+
+        guard let selectedDepth else { return nil }
+        // Keep the precise RGB/mask boundary ray and borrow only the registered
+        // LiDAR range from the nearest trustworthy object pixel.
+        let cameraPoint = cameraPoint(
+            x: Float(pixelX),
+            y: Float(pixelY),
+            depth: selectedDepth
+        )
+        let world = cameraTransform * cameraPoint
+        let worldPosition = SIMD3<Float>(world.x, world.y, world.z)
+        let offset = worldPosition - planeOrigin
+        return Vec2(
+            x: Double(simd_dot(offset, planeXAxis)) * 1_000,
+            y: Double(simd_dot(offset, planeYAxis)) * 1_000
+        )
+    }
+
+    private func cameraPoint(x: Float, y: Float, depth: Float) -> SIMD4<Float> {
+        SIMD4<Float>(
+            (x - cx) / fx * depth,
+            -(y - cy) / fy * depth,
+            -depth,
+            1
+        )
+    }
+}
+
 private enum ColoredGlassMaskBuilder {
     private struct RGB {
         let r: Double
@@ -834,34 +1060,60 @@ private enum ColoredGlassMaskBuilder {
                 let dg = actual.g - background.g
                 let db = actual.b - background.b
                 let residual = sqrt(dr * dr + dg * dg + db * db)
-                let actualChroma = max(actual.r, max(actual.g, actual.b))
-                    - min(actual.r, min(actual.g, actual.b))
-                let backgroundChroma = max(background.r, max(background.g, background.b))
-                    - min(background.r, min(background.g, background.b))
+                let actualMaximum = max(actual.r, max(actual.g, actual.b))
+                let actualMinimum = min(actual.r, min(actual.g, actual.b))
+                let backgroundMaximum = max(background.r, max(background.g, background.b))
+                let backgroundMinimum = min(background.r, min(background.g, background.b))
+                let actualChroma = actualMaximum - actualMinimum
+                let backgroundChroma = backgroundMaximum - backgroundMinimum
                 let actualTotal = max(1, actual.r + actual.g + actual.b)
                 let backgroundTotal = max(1, background.r + background.g + background.b)
+                let actualSaturation = actualChroma / max(1, actualMaximum)
+                let backgroundSaturation = backgroundChroma / max(1, backgroundMaximum)
+                let actualLuminance = actual.r * 0.2126 + actual.g * 0.7152 + actual.b * 0.0722
+                let backgroundLuminance = background.r * 0.2126
+                    + background.g * 0.7152
+                    + background.b * 0.0722
+                let luminanceRatio = actualLuminance / max(8, backgroundLuminance)
                 let chromaticShift = sqrt(
                     pow(actual.r / actualTotal - background.r / backgroundTotal, 2)
                         + pow(actual.g / actualTotal - background.g / backgroundTotal, 2)
                         + pow(actual.b / actualTotal - background.b / backgroundTotal, 2)
                 )
 
-                let coloredTint = actualChroma >= max(10, backgroundChroma + 5)
-                    && chromaticShift >= 0.018
-                    && residual >= 12
-                let changedHue = chromaticShift >= 0.034 && residual >= 18
-                let strongColorResidual = residual >= 42 && chromaticShift >= 0.021
-                let neutralShadow = dr < -10 && dg < -10 && db < -10
-                    && chromaticShift < 0.040
-                    && actualChroma < backgroundChroma + 10
+                let saturationFloor = max(0.055, backgroundSaturation + 0.025)
+                let coloredTint = actualChroma >= max(8, backgroundChroma + 4)
+                    && actualSaturation >= saturationFloor
+                    && chromaticShift >= 0.015
+                    && residual >= 11
+                let changedHue = chromaticShift >= 0.030
+                    && actualSaturation >= max(0.050, backgroundSaturation + 0.018)
+                    && residual >= 17
+                let strongColorResidual = residual >= 38
+                    && chromaticShift >= 0.019
+                    && actualSaturation >= 0.065
 
-                if (coloredTint || changedHue || strongColorResidual) && !neutralShadow {
+                // A desk shadow lowers all three channels together. Earlier
+                // versions accepted it whenever illumination changed the RGB
+                // ratios slightly, stretching a 50 mm piece to 70+ mm. Preserve
+                // genuinely dark saturated glass, but reject neutral/weakly
+                // tinted darkening even under a strong lighting gradient.
+                let allChannelsDarker = dr < -9 && dg < -9 && db < -9
+                let castShadow = allChannelsDarker
+                    && luminanceRatio < 0.80
+                    && actualLuminance < backgroundLuminance - 16
+                    && actualSaturation < max(0.30, backgroundSaturation + 0.14)
+
+                if (coloredTint || changedHue || strongColorResidual) && !castShadow {
                     mask[x, y] = 255
                 }
             }
         }
 
-        mask = mask.opened(radius: 1).closed(radius: 3)
+        // One-pixel cleanup removes camera noise without growing the silhouette
+        // into the neighboring cast shadow. At the 512 px analysis scale a
+        // radius of three was visibly inflating every physical dimension.
+        mask = mask.opened(radius: 1).closed(radius: 1)
         mask = mask.filteredComponents(
             minimumPixels: max(24, Int(Double(width * height) * 0.00018)),
             maximumPixels: Int(Double(width * height) * 0.115),

@@ -24,7 +24,9 @@ struct ExperienceRootView: View {
                     ResultScreen(model: model)
                 }
             }
-            .padding(28)
+            // The club intro is a true edge-to-edge video. Every interactive
+            // booth screen keeps the existing safe visual margin.
+            .padding(model.step == .intro ? 0 : 28)
             .transition(.asymmetric(
                 insertion: .opacity.combined(with: .move(edge: .trailing)),
                 removal: .opacity.combined(with: .scale(scale: 0.985))
@@ -36,6 +38,7 @@ struct ExperienceRootView: View {
                 value: model.step
             )
         }
+        .statusBarHidden(model.step == .intro)
         .sheet(isPresented: $model.isSettingsPresented) {
             SettingsScreen(model: model)
         }

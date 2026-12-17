@@ -72,13 +72,18 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
                 }
             }
 
-            guard let best = successful.max(by: { lhs, rhs in
+            let exactCount = successful.filter { $0.draft.pieces.count == expectedCount }
+            let measurements = exactCount.count >= 4 ? exactCount : successful
+            guard let best = measurements.max(by: { lhs, rhs in
                 lhs.selectionScore(expectedCount: expectedCount)
                     < rhs.selectionScore(expectedCount: expectedCount)
             }) else {
                 throw ExperienceServiceError.noContours
             }
-            return best.stabilizedDraft(using: successful)
+            guard best.hasStableDimensions(using: measurements) else {
+                throw ExperienceServiceError.noStablePlane
+            }
+            return best.stabilizedDraft(using: measurements)
         }.value
         pause()
         return draft
@@ -115,12 +120,18 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
                     )
                 )
                 lastTimestamp = frame.timestamp
-                if captures.count == 5 { break }
+                // Nine synchronized observations let us reject camera motion
+                // and reflective-depth outliers before reporting millimeters.
+                if captures.count == 9 { break }
             }
             try await Task.sleep(nanoseconds: 70_000_000)
         }
 
-        if !captures.isEmpty { return captures }
+        if captures.count >= 5,
+           let stable = Self.stabilizedPlaneCaptures(captures),
+           stable.count >= 5 {
+            return stable
+        }
         guard let frame = session.currentFrame else {
             throw ExperienceServiceError.captureUnavailable
         }
@@ -128,6 +139,58 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
             throw ExperienceServiceError.trackingNotReady
         }
         throw ExperienceServiceError.noStablePlane
+    }
+
+    /// Uses one consensus desk height for the entire synchronized burst. The
+    /// world-space X/Z origin may move with the camera, but the metric scale is
+    /// governed by this height; fixing it removes frame-to-frame size pumping.
+    private static func stabilizedPlaneCaptures(_ captures: [ReadyCapture]) -> [ReadyCapture]? {
+        let heights = captures.map { $0.planeTransform.columns.3.y }.sorted()
+        guard !heights.isEmpty else { return nil }
+        let medianHeight = heights[heights.count / 2]
+        let inliers = captures.filter {
+            abs($0.planeTransform.columns.3.y - medianHeight) <= 0.0045
+        }
+        guard inliers.count >= 5 else { return nil }
+        let referenceCamera = inliers[inliers.count / 2].frame.camera.transform
+        let referencePosition = SIMD3<Float>(
+            referenceCamera.columns.3.x,
+            referenceCamera.columns.3.y,
+            referenceCamera.columns.3.z
+        )
+        let referenceForward = simd_normalize(-SIMD3<Float>(
+            referenceCamera.columns.2.x,
+            referenceCamera.columns.2.y,
+            referenceCamera.columns.2.z
+        ))
+        let motionStable = inliers.allSatisfy { capture in
+            let camera = capture.frame.camera.transform
+            let position = SIMD3<Float>(
+                camera.columns.3.x,
+                camera.columns.3.y,
+                camera.columns.3.z
+            )
+            let forward = simd_normalize(-SIMD3<Float>(
+                camera.columns.2.x,
+                camera.columns.2.y,
+                camera.columns.2.z
+            ))
+            return simd_distance(position, referencePosition) <= 0.012
+                && simd_dot(forward, referenceForward) >= 0.998
+        }
+        guard motionStable else { return nil }
+        return inliers.map { capture in
+            var transform = capture.planeTransform
+            var origin = transform.columns.3
+            origin.y = medianHeight
+            transform.columns.3 = origin
+            return ReadyCapture(
+                frame: capture.frame,
+                planeTransform: transform,
+                planeSource: capture.planeSource,
+                depthQuality: capture.depthQuality
+            )
+        }
     }
 
     private struct DeskPlane {
@@ -164,9 +227,9 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
             camera.columns.2.z
         ))
         let downwardAlignment = simd_dot(forward, SIMD3<Float>(0, -1, 0))
-        return cameraHeight >= 0.30
-            && cameraHeight <= 0.80
-            && downwardAlignment >= 0.91
+        return cameraHeight >= 0.35
+            && cameraHeight <= 0.70
+            && downwardAlignment >= 0.96
     }
 
     private static func bestDeskPlane(in frame: ARFrame) -> ARPlaneAnchor? {
@@ -328,15 +391,22 @@ private enum DepthDeskPlaneEstimator {
         }
 
         guard heights.count >= 80 else { return nil }
-        let binWidth: Float = 0.004
+        // Two-millimeter bins preserve the absolute scale while still grouping
+        // the normal noise of smoothed scene depth. Among substantial modes,
+        // choose the lowest world-space surface: colored pieces sit above the
+        // desk and therefore cannot accidentally become the reference plane.
+        let binWidth: Float = 0.002
         var bins: [Int: Int] = [:]
         for height in heights {
             bins[Int((height / binWidth).rounded()), default: 0] += 1
         }
-        guard let modalBin = bins.max(by: { $0.value < $1.value })?.key else { return nil }
+        guard let maximumBinCount = bins.values.max() else { return nil }
+        let substantialBins = bins.filter { $0.value >= max(8, Int(Double(maximumBinCount) * 0.38)) }
+        guard let modalBin = substantialBins.keys.min() else { return nil }
         let modalHeight = Float(modalBin) * binWidth
-        let inliers = heights.filter { abs($0 - modalHeight) <= 0.012 }
-        guard Double(inliers.count) / Double(heights.count) >= 0.42 else { return nil }
+        let inliers = heights.filter { abs($0 - modalHeight) <= 0.006 }
+        guard inliers.count >= 60,
+              Double(inliers.count) / Double(heights.count) >= 0.34 else { return nil }
 
         let sorted = inliers.sorted()
         let deskHeight = sorted[sorted.count / 2]
