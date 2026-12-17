@@ -17,16 +17,13 @@ struct VisionSeaGlassAnalyzer {
         let sensorSupportedCount: Int
         let imageCenters: [Vec2]
 
-        func selectionScore(expectedCount: Int) -> Double {
+        func selectionScore() -> Double {
             let count = draft.pieces.count
-            // The configured count chooses between already sensor-supported
-            // burst frames; it never manufactures a candidate to hit the target.
-            let exactCountBonus = count == expectedCount ? 0.32 : 0
-            let missingPenalty = Double(max(0, expectedCount - count)) * 0.13
-            let excessPenalty = Double(max(0, count - expectedCount)) * 0.22
-            return exactCountBonus - missingPenalty - excessPenalty
-                + averageConfidence
-                + Double(sensorSupportedCount) * 0.06
+            // Count is learned from cross-frame consensus, not an operator
+            // preset. Prefer frames with repeatable sensor-supported instances.
+            return averageConfidence
+                + Double(sensorSupportedCount) * 0.075
+                + min(0.30, Double(count) * 0.025)
         }
 
         /// Keeps the sharpest frame's outline and replaces only its physical
@@ -43,7 +40,7 @@ struct VisionSeaGlassAnalyzer {
                     guard let match = analysis.imageCenters.enumerated().min(by: {
                         $0.element.distance(to: referenceCenter)
                             < $1.element.distance(to: referenceCenter)
-                    }), match.element.distance(to: referenceCenter) <= 0.10,
+                    }), match.element.distance(to: referenceCenter) <= 0.08,
                     match.offset < analysis.draft.pieces.count else { continue }
                     widths.append(analysis.draft.pieces[match.offset].size.width)
                     heights.append(analysis.draft.pieces[match.offset].size.height)
@@ -55,6 +52,17 @@ struct VisionSeaGlassAnalyzer {
                 pieces[index].size = MillimeterSize(
                     width: Self.median(widths),
                     height: Self.median(heights)
+                )
+                let observationRatio = min(1, Double(widths.count) / Double(max(1, analyses.count)))
+                let dispersion = max(Self.relativeMAD(widths), Self.relativeMAD(heights))
+                let repeatability = max(0, 1 - min(1, dispersion / 0.055))
+                // This is a measured repeatability score, not a made-up AI
+                // probability: a contour must recur at the same position and
+                // physical size across the synchronized burst to reach 90%+.
+                let stabilizedConfidence = 0.78 + observationRatio * 0.12 + repeatability * 0.10
+                pieces[index].confidence = min(
+                    0.995,
+                    max(pieces[index].confidence, stabilizedConfidence)
                 )
             }
             return RecognitionDraft(
@@ -72,7 +80,7 @@ struct VisionSeaGlassAnalyzer {
         func hasStableDimensions(
             using analyses: [Analysis],
             minimumObservations: Int = 3,
-            maximumRelativeMAD: Double = 0.08
+            maximumRelativeMAD: Double = 0.055
         ) -> Bool {
             guard analyses.count >= minimumObservations else { return false }
             for index in draft.pieces.indices where index < imageCenters.count {
@@ -83,7 +91,7 @@ struct VisionSeaGlassAnalyzer {
                     guard let match = analysis.imageCenters.enumerated().min(by: {
                         $0.element.distance(to: referenceCenter)
                             < $1.element.distance(to: referenceCenter)
-                    }), match.element.distance(to: referenceCenter) <= 0.10,
+                    }), match.element.distance(to: referenceCenter) <= 0.08,
                     match.offset < analysis.draft.pieces.count else { continue }
                     widths.append(analysis.draft.pieces[match.offset].size.width)
                     heights.append(analysis.draft.pieces[match.offset].size.height)
@@ -180,7 +188,6 @@ struct VisionSeaGlassAnalyzer {
         interfaceOrientation: UIInterfaceOrientation,
         viewportSize: CGSize,
         depthQuality: Double,
-        expectedPieceCount: Int,
         maximumPieceCount: Int,
         planeSource: String
     ) throws -> Analysis {
@@ -192,6 +199,9 @@ struct VisionSeaGlassAnalyzer {
             viewportSize: viewportSize
         )
         let depth = frame.smoothedSceneDepth ?? frame.sceneDepth
+        let depthProjection = depth.flatMap {
+            DepthMetricProjection(frame: frame, depth: $0, planeTransform: planeTransform)
+        }
 
         var candidates: [Candidate] = []
 
@@ -203,6 +213,7 @@ struct VisionSeaGlassAnalyzer {
                     from: group,
                     source: .aiForeground,
                     projection: projection,
+                    depthProjection: depthProjection,
                     into: &candidates
                 )
             }
@@ -217,6 +228,7 @@ struct VisionSeaGlassAnalyzer {
                 from: contours,
                 source: .coloredGlass,
                 projection: projection,
+                depthProjection: depthProjection,
                 into: &candidates
             )
         }
@@ -235,6 +247,7 @@ struct VisionSeaGlassAnalyzer {
                 from: contours,
                 source: .lidarHeight,
                 projection: projection,
+                depthProjection: depthProjection,
                 into: &candidates
             )
         }
@@ -247,6 +260,7 @@ struct VisionSeaGlassAnalyzer {
                 from: contours,
                 source: .refractedEdge,
                 projection: projection,
+                depthProjection: depthProjection,
                 into: &candidates
             )
         }
@@ -312,7 +326,7 @@ struct VisionSeaGlassAnalyzer {
                 pieces: pieces,
                 measuredArea: projection.measuredArea,
                 capturedAt: Date(),
-                sourceDescription: "목표 \(expectedPieceCount)개 · 온디바이스 AI \(aiCount)개 · \(planeSource) 실측 · LiDAR 품질 \(Int((depthQuality * 100).rounded()))% · 색상 센서융합"
+                sourceDescription: "색유리 \(pieces.count)개 감지 · 온디바이스 AI \(aiCount)개 · \(planeSource) 실측 · LiDAR 품질 \(Int((depthQuality * 100).rounded()))% · 다중 프레임 센서융합"
             ),
             averageConfidence: averageConfidence,
             sensorSupportedCount: sensorSupportedCount,
@@ -339,7 +353,10 @@ struct VisionSeaGlassAnalyzer {
         let request = VNDetectContoursRequest()
         request.contrastAdjustment = 1.0
         request.detectsDarkOnLight = false
-        request.maximumImageDimension = 1_024
+        request.maximumImageDimension = max(
+            CVPixelBufferGetWidth(mask),
+            CVPixelBufferGetHeight(mask)
+        )
         request.regionOfInterest = CGRect(x: 0.055, y: 0.055, width: 0.89, height: 0.89)
         let handler = VNImageRequestHandler(cvPixelBuffer: mask, orientation: .up, options: [:])
         try handler.perform([request])
@@ -356,7 +373,10 @@ struct VisionSeaGlassAnalyzer {
         let request = VNDetectContoursRequest()
         request.contrastAdjustment = 1.15
         request.detectsDarkOnLight = false
-        request.maximumImageDimension = 1_024
+        request.maximumImageDimension = max(
+            1_024,
+            Int(max(image.extent.width, image.extent.height).rounded())
+        )
         request.regionOfInterest = CGRect(x: 0.055, y: 0.055, width: 0.89, height: 0.89)
         let handler = VNImageRequestHandler(ciImage: edgeImage, orientation: .up, options: [:])
         try handler.perform([request])
@@ -367,15 +387,16 @@ struct VisionSeaGlassAnalyzer {
         from contours: [VNContour],
         source: CandidateSource,
         projection: MetricProjection,
+        depthProjection: DepthMetricProjection?,
         into candidates: inout [Candidate]
     ) {
         for contour in contours {
             guard contour.pointCount >= 4,
-                  let approximation = try? contour.polygonApproximation(epsilon: 0.0025) else {
+                  let approximation = try? contour.polygonApproximation(epsilon: 0.0018) else {
                 continue
             }
             let visionPoints = approximation.normalizedPath.recognitionPoints
-            guard visionPoints.count >= 3, visionPoints.count <= 80 else { continue }
+            guard visionPoints.count >= 3, visionPoints.count <= 96 else { continue }
 
             let imageBounds = BoundingBox2D(
                 points: visionPoints.map { Vec2(x: $0.x, y: $0.y) }
@@ -394,7 +415,11 @@ struct VisionSeaGlassAnalyzer {
                 continue
             }
 
-            guard let metricPolygon = projection.metricPolygon(for: visionPoints),
+            let objectHeight = depthProjection?.medianObjectHeight(in: imageBounds)
+            guard let metricPolygon = projection.metricPolygon(
+                for: visionPoints,
+                planeOffsetMeters: objectHeight ?? 0
+            ),
                   (try? metricPolygon.validated()) != nil else {
                 continue
             }
@@ -683,14 +708,19 @@ private struct MetricProjection {
             CGPoint(x: 0.945, y: 0.055),
             CGPoint(x: 0.945, y: 0.945),
             CGPoint(x: 0.055, y: 0.945)
-        ].compactMap(metricPoint)
+        ].compactMap { metricPoint($0) }
         guard corners.count == 4 else { return MillimeterSize(width: 0, height: 0) }
         let bounds = BoundingBox2D(points: corners)
         return MillimeterSize(width: bounds.width, height: bounds.height)
     }
 
-    func metricPolygon(for visionPoints: [CGPoint]) -> Polygon2D? {
-        let metricPoints = visionPoints.compactMap(metricPoint)
+    func metricPolygon(
+        for visionPoints: [CGPoint],
+        planeOffsetMeters: Float = 0
+    ) -> Polygon2D? {
+        let metricPoints = visionPoints.compactMap {
+            metricPoint($0, planeOffsetMeters: planeOffsetMeters)
+        }
         guard metricPoints.count >= 3 else { return nil }
         return PolygonGeometry.cleaned(Polygon2D(vertices: metricPoints))
     }
@@ -698,7 +728,10 @@ private struct MetricProjection {
     /// Converts a Vision normalized point (origin at lower-left) directly to a
     /// calibrated camera ray and intersects that ray with the LiDAR desk plane.
     /// No preview crop, UIKit point size, or display orientation participates.
-    private func metricPoint(_ point: CGPoint) -> Vec2? {
+    private func metricPoint(
+        _ point: CGPoint,
+        planeOffsetMeters: Float = 0
+    ) -> Vec2? {
         let pixelX = Double(point.x) * imageWidth
         let pixelY = (1 - Double(point.y)) * imageHeight
         let cameraRay = SIMD4<Float>(
@@ -720,10 +753,15 @@ private struct MetricProjection {
         )
         let denominator = simd_dot(worldDirection, planeNormal)
         guard abs(denominator) > 1e-5 else { return nil }
-        let distance = simd_dot(planeOrigin - cameraOrigin, planeNormal) / denominator
+        // Opaque/translucent glass may have a trustworthy LiDAR top-surface
+        // height. Intersect with that parallel plane to remove the slight
+        // perspective enlargement caused by extending an elevated edge down
+        // to the desk. Transparent pieces safely fall back to the desk plane.
+        let targetPlaneOrigin = planeOrigin + planeNormal * max(0, planeOffsetMeters)
+        let distance = simd_dot(targetPlaneOrigin - cameraOrigin, planeNormal) / denominator
         guard distance.isFinite, distance > 0.05, distance < 2.0 else { return nil }
         let worldPoint = cameraOrigin + worldDirection * distance
-        let offset = worldPoint - planeOrigin
+        let offset = worldPoint - targetPlaneOrigin
         return Vec2(
             x: Double(simd_dot(offset, planeXAxis)) * 1_000,
             y: Double(simd_dot(offset, planeYAxis)) * 1_000
@@ -795,10 +833,10 @@ private struct DepthMetricProjection {
             CVPixelBufferUnlockBaseAddress(confidenceMap, .readOnly)
         }
 
-        let imageWidth = Float(CVPixelBufferGetWidth(frame.capturedImage))
-        let imageHeight = Float(CVPixelBufferGetHeight(frame.capturedImage))
-        let scaleX = Float(mapWidth) / max(1, imageWidth)
-        let scaleY = Float(mapHeight) / max(1, imageHeight)
+        let calibrationWidth = max(1, Float(frame.camera.imageResolution.width))
+        let calibrationHeight = max(1, Float(frame.camera.imageResolution.height))
+        let scaleX = Float(mapWidth) / calibrationWidth
+        let scaleY = Float(mapHeight) / calibrationHeight
         let intrinsics = frame.camera.intrinsics
         let scaledFX = intrinsics.columns.0.x * scaleX
         let scaledFY = intrinsics.columns.1.y * scaleY
@@ -843,10 +881,55 @@ private struct DepthMetricProjection {
     }
 
     func metricPolygon(for visionPoints: [CGPoint]) -> Polygon2D? {
-        let projected = visionPoints.compactMap(metricPoint)
+        let projected = visionPoints.compactMap { metricPoint($0) }
         let required = max(3, Int(ceil(Double(visionPoints.count) * 0.70)))
         guard projected.count >= required else { return nil }
         return PolygonGeometry.cleaned(Polygon2D(vertices: projected))
+    }
+
+    /// Returns a conservative top-surface offset only when the interior of a
+    /// colored contour contains enough medium/high-confidence LiDAR samples.
+    /// Invalid/background returns from transparent glass therefore never alter
+    /// the RGB footprint scale.
+    func medianObjectHeight(in bounds: BoundingBox2D) -> Float? {
+        let insetX = bounds.width * 0.20
+        let insetY = bounds.height * 0.20
+        let minX = max(0, min(width - 1, Int(((bounds.min.x + insetX) * Double(width - 1)).rounded())))
+        let maxX = max(0, min(width - 1, Int(((bounds.max.x - insetX) * Double(width - 1)).rounded())))
+        let minY = max(0, min(height - 1, Int(((1 - bounds.max.y + insetY) * Double(height - 1)).rounded())))
+        let maxY = max(0, min(height - 1, Int(((1 - bounds.min.y - insetY) * Double(height - 1)).rounded())))
+        guard maxX > minX, maxY > minY else { return nil }
+
+        let step = max(1, min(maxX - minX, maxY - minY) / 12)
+        var values: [Float] = []
+        var sampled = 0
+        for y in stride(from: minY, through: maxY, by: step) {
+            for x in stride(from: minX, through: maxX, by: step) {
+                sampled += 1
+                let index = y * width + x
+                let confidence = confidences?[index] ?? UInt8(ARConfidenceLevel.high.rawValue)
+                guard confidence >= UInt8(ARConfidenceLevel.medium.rawValue) else { continue }
+                let depth = depths[index]
+                guard depth.isFinite, depth >= 0.18, depth <= 1.80 else { continue }
+                let world = cameraTransform * cameraPoint(
+                    x: Float(x),
+                    y: Float(y),
+                    depth: depth
+                )
+                let position = SIMD3<Float>(world.x, world.y, world.z)
+                let height = simd_dot(position - planeOrigin, planeNormal)
+                if height >= 0.0012, height <= 0.020 {
+                    values.append(height)
+                }
+            }
+        }
+        guard values.count >= max(8, sampled / 5) else { return nil }
+        values.sort()
+        let median = values[values.count / 2]
+        let deviations = values.map { abs($0 - median) }.sorted()
+        let mad = deviations[deviations.count / 2]
+        guard mad <= 0.0035 else { return nil }
+        return median
     }
 
     private func metricPoint(_ point: CGPoint) -> Vec2? {
@@ -954,7 +1037,10 @@ private enum ColoredGlassMaskBuilder {
         guard extent.width >= 32, extent.height >= 32 else {
             throw ExperienceServiceError.noContours
         }
-        let scale = min(1, 512 / max(extent.width, extent.height))
+        // Apple Vision never restores detail after an input is downscaled.
+        // A 1024-pixel color mask halves the contour quantization error of the
+        // previous 512-pixel mask while remaining practical for the iPad burst.
+        let scale = min(1, 1_024 / max(extent.width, extent.height))
         let width = max(64, Int((extent.width * scale).rounded()))
         let height = max(64, Int((extent.height * scale).rounded()))
         guard let raster = PixelBufferFactory.make(

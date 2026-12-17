@@ -4,6 +4,50 @@ import XCTest
 
 final class NestingTests: XCTestCase {
     @MainActor
+    func testVisitorChoosesTheExactSubsetUsedForNesting() {
+        let model = ExperienceModel(
+            configuration: .default,
+            captureService: DemoCaptureService(),
+            nestingService: CoreNestingService()
+        )
+        let outline = [
+            NormalizedPoint(x: 0, y: 0),
+            NormalizedPoint(x: 1, y: 0),
+            NormalizedPoint(x: 1, y: 1),
+            NormalizedPoint(x: 0, y: 1)
+        ]
+        let first = RecognizedSeaGlass(
+            label: "바다유리 1",
+            size: MillimeterSize(width: 20, height: 18),
+            outline: outline,
+            confidence: 0.95,
+            color: .aqua,
+            isIncluded: false
+        )
+        let second = RecognizedSeaGlass(
+            label: "바다유리 2",
+            size: MillimeterSize(width: 16, height: 14),
+            outline: outline,
+            confidence: 0.94,
+            color: .cobalt,
+            isIncluded: false
+        )
+        model.recognitionDraft = RecognitionDraft(
+            pieces: [first, second],
+            measuredArea: MillimeterSize(width: 300, height: 220),
+            capturedAt: Date(),
+            sourceDescription: "test"
+        )
+
+        XCTAssertFalse(model.hasSelectedPieces)
+        model.setAllPiecesIncluded(true)
+        XCTAssertEqual(model.includedPieces.map(\.id), [first.id, second.id])
+
+        model.togglePiece(first.id)
+        XCTAssertEqual(model.includedPieces.map(\.id), [second.id])
+    }
+
+    @MainActor
     func testEveryParticipantReentersTheIntroBeforeCapture() {
         let model = ExperienceModel(
             configuration: .default,

@@ -11,12 +11,6 @@ final class CoreNestingService: ExperienceNestingService {
         onSnapshot: @escaping (NestingSnapshot) -> Void
     ) async throws -> NestingRecommendation {
         guard !pieces.isEmpty else { throw ExperienceServiceError.noPieces }
-        guard pieces.count == configuration.expectedPieceCount else {
-            throw ExperienceServiceError.pieceCountMismatch(
-                expected: configuration.expectedPieceCount,
-                actual: pieces.count
-            )
-        }
 
         let nestingPieces = try pieces.map { piece in
             let vertices = piece.outline.map {

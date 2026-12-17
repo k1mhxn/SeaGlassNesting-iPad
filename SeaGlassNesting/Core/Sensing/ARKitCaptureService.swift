@@ -59,12 +59,11 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
         guard hasSynchronizedDepth else { throw ExperienceServiceError.trackingNotReady }
     }
 
-    func capture(configuration: ExperienceConfiguration) async throws -> RecognitionDraft {
+    func capture(configuration _: ExperienceConfiguration) async throws -> RecognitionDraft {
         try await prepare()
         let captures = try await captureReadyFrames()
         let orientation = Self.interfaceOrientation
         let viewport = viewportSize
-        let expectedCount = configuration.expectedPieceCount
         let draft = try await Task.detached(priority: .userInitiated) {
             var successful: [VisionSeaGlassAnalyzer.Analysis] = []
             for capture in captures {
@@ -75,19 +74,27 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
                     interfaceOrientation: orientation,
                     viewportSize: viewport,
                     depthQuality: capture.depthQuality,
-                    expectedPieceCount: expectedCount,
-                    maximumPieceCount: min(20, expectedCount + 4),
+                    maximumPieceCount: 20,
                     planeSource: capture.planeSource
                 ) {
                     successful.append(analysis)
                 }
             }
 
-            let exactCount = successful.filter { $0.draft.pieces.count == expectedCount }
-            let measurements = exactCount.count >= 3 ? exactCount : successful
+            // There is intentionally no operator-entered target count. Choose
+            // the count that repeats across the largest stable frame group;
+            // visitors select the desired subset after recognition.
+            let groups = Dictionary(grouping: successful, by: { $0.draft.pieces.count })
+            let measurements = groups.values
+                .filter { $0.count >= 3 }
+                .max { lhs, rhs in
+                    if lhs.count != rhs.count { return lhs.count < rhs.count }
+                    let lhsScore = lhs.reduce(0) { $0 + $1.selectionScore() }
+                    let rhsScore = rhs.reduce(0) { $0 + $1.selectionScore() }
+                    return lhsScore < rhsScore
+                } ?? successful
             guard let best = measurements.max(by: { lhs, rhs in
-                lhs.selectionScore(expectedCount: expectedCount)
-                    < rhs.selectionScore(expectedCount: expectedCount)
+                lhs.selectionScore() < rhs.selectionScore()
             }) else {
                 throw ExperienceServiceError.noContours
             }
@@ -161,7 +168,7 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
         guard !heights.isEmpty else { return nil }
         let medianHeight = heights[heights.count / 2]
         let heightInliers = captures.filter {
-            abs($0.planeTransform.columns.3.y - medianHeight) <= 0.012
+            abs($0.planeTransform.columns.3.y - medianHeight) <= 0.006
         }
         guard heightInliers.count >= 3 else { return nil }
         let referenceCamera = heightInliers[heightInliers.count / 2].frame.camera.transform
@@ -224,17 +231,30 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
         }
         let anchorTransform = bestDeskPlane(in: frame)?.transform
 
-        // Fuse sources only when they describe the same physical surface. This
-        // preserves the synchronized LiDAR scale while an AR plane contributes
-        // temporal stability, exactly where a blank or glossy table is difficult.
-        let candidates = [rawTransform, smoothedTransform, anchorTransform].compactMap { $0 }
-        guard !candidates.isEmpty else { return nil }
-        let heights = candidates.map { $0.columns.3.y }.sorted()
-        let centerHeight = heights[heights.count / 2]
-        let agreeing = candidates.filter { abs($0.columns.3.y - centerHeight) <= 0.025 }
-        guard !agreeing.isEmpty else { return nil }
-        let fusedHeights = agreeing.map { $0.columns.3.y }.sorted()
-        let fusedHeight = fusedHeights[fusedHeights.count / 2]
+        // Scene depth is synchronized with the RGB frame and therefore owns the
+        // metric scale. An ARPlaneAnchor is allowed to damp noise only when it
+        // already agrees closely; it must never pull a thin object measurement
+        // toward an unrelated floor/seed plane.
+        guard rawTransform != nil || smoothedTransform != nil || anchorTransform != nil else {
+            return nil
+        }
+        let depthTransforms = [rawTransform, smoothedTransform].compactMap { $0 }
+        let depthHeight: Float?
+        if depthTransforms.count == 2 {
+            let rawHeight = depthTransforms[0].columns.3.y
+            let smoothHeight = depthTransforms[1].columns.3.y
+            depthHeight = abs(rawHeight - smoothHeight) <= 0.012
+                ? (rawHeight + smoothHeight) / 2
+                : rawTransform?.columns.3.y
+        } else {
+            depthHeight = depthTransforms.first?.columns.3.y
+        }
+
+        var fusedHeight = depthHeight ?? anchorTransform!.columns.3.y
+        if let depthHeight, let anchorHeight = anchorTransform?.columns.3.y,
+           abs(depthHeight - anchorHeight) <= 0.010 {
+            fusedHeight = depthHeight * 0.80 + anchorHeight * 0.20
+        }
         var transform = rawTransform ?? smoothedTransform ?? anchorTransform!
         var origin = transform.columns.3
         origin.y = fusedHeight
@@ -394,10 +414,12 @@ private enum DepthDeskPlaneEstimator {
         let depthStride = CVPixelBufferGetBytesPerRow(map) / MemoryLayout<Float32>.stride
         let depthPixels = depthBase.assumingMemoryBound(to: Float32.self)
 
-        let imageWidth = Float(CVPixelBufferGetWidth(frame.capturedImage))
-        let imageHeight = Float(CVPixelBufferGetHeight(frame.capturedImage))
-        let scaleX = Float(width) / imageWidth
-        let scaleY = Float(height) / imageHeight
+        // ARCamera intrinsics are calibrated for imageResolution. Scale them to
+        // the much smaller scene-depth grid exactly once before unprojection.
+        let calibrationWidth = max(1, Float(frame.camera.imageResolution.width))
+        let calibrationHeight = max(1, Float(frame.camera.imageResolution.height))
+        let scaleX = Float(width) / calibrationWidth
+        let scaleY = Float(height) / calibrationHeight
         let intrinsics = frame.camera.intrinsics
         let fx = intrinsics.columns.0.x * scaleX
         let fy = intrinsics.columns.1.y * scaleY
@@ -544,7 +566,6 @@ private struct LegacyVisionSeaGlassAnalyzer {
         interfaceOrientation: UIInterfaceOrientation,
         viewportSize: CGSize,
         depthQuality: Double,
-        expectedPieceCount: Int,
         maximumPieceCount: Int
     ) throws -> RecognitionDraft {
         let sourceImage = CIImage(cvPixelBuffer: frame.capturedImage)
@@ -731,7 +752,7 @@ private struct LegacyVisionSeaGlassAnalyzer {
             pieces: pieces,
             measuredArea: measuredArea,
             capturedAt: Date(),
-            sourceDescription: "목표 \(expectedPieceCount)개 · 책상 평면 실측 · LiDAR 품질 \(Int((depthQuality * 100).rounded()))% · RGB 다중 윤곽"
+            sourceDescription: "색유리 \(pieces.count)개 감지 · 책상 평면 실측 · LiDAR 품질 \(Int((depthQuality * 100).rounded()))% · RGB 다중 윤곽"
         )
     }
 

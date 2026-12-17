@@ -88,8 +88,8 @@ private struct WelcomeScreen: View {
                     .fixedSize(horizontal: false, vertical: true)
 
                 Label(
-                    "현재 설정: 바다유리 \(model.configuration.expectedPieceCount)개를 모두 사용",
-                    systemImage: "checklist.checked"
+                    "촬영 후 원하는 바다유리를 직접 선택하고, 선택한 조각은 빠짐없이 배치",
+                    systemImage: "hand.tap.fill"
                 )
                 .font(.headline.weight(.bold))
                 .foregroundStyle(SeaGlassTheme.oceanDark)
@@ -172,7 +172,7 @@ private struct CaptureScreen: View {
             ScreenHeader(
                 eyebrow: "1 · 책상 위에서 바로 측정",
                 title: "바다유리를 책상 위에 펼쳐 주세요",
-                detail: "색이 있는 \(model.configuration.expectedPieceCount)개를 서로 2 cm 이상 떨어뜨리세요. 먼저 iPad를 천천히 움직여 책상을 2~3초 스캔하고, 30~90 cm 위에서 평행하게 멈춘 뒤 촬영해 주세요.",
+                detail: "사용할 수 있는 색이 있는 바다유리를 서로 2 cm 이상 떨어뜨리세요. 먼저 iPad를 천천히 움직여 책상을 2~3초 스캔하고, 30~90 cm 위에서 평행하게 멈춘 뒤 촬영해 주세요.",
                 onBack: model.startOver
             )
 
@@ -355,7 +355,7 @@ private struct SensorFusionToast: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("센서 융합 측정 중")
                         .font(.subheadline.weight(.bold))
-                    Text("5개 프레임의 AI 외곽과 LiDAR 축척을 안정화합니다")
+                    Text("여러 동기 프레임의 RGB 윤곽과 LiDAR 축척을 중앙값으로 안정화합니다")
                         .font(.caption)
                         .foregroundStyle(.white.opacity(0.76))
                 }
@@ -399,37 +399,43 @@ private struct ReviewScreen: View {
                 VStack(alignment: .leading, spacing: 16) {
                     Text("측정 요약")
                         .font(.title2.weight(.black))
-                    MetricChip(icon: "number.circle", title: "설정한 개수", value: "\(model.configuration.expectedPieceCount)개")
                     MetricChip(icon: "square.on.square", title: "찾은 조각", value: "\(model.recognitionDraft?.pieces.count ?? 0)개")
-                    MetricChip(icon: "checkmark.circle", title: "계산에 포함", value: "\(model.includedPieces.count)개")
+                    MetricChip(icon: "hand.tap", title: "선택한 조각", value: "\(model.includedPieces.count)개")
                     MetricChip(
                         icon: "circle.dashed",
                         title: "원형 티코스터",
                         value: "지름 \(Int(min(model.configuration.frameSize.width, model.configuration.frameSize.height))) mm"
                     )
                     Divider()
-                    if let message = model.pieceCountValidationMessage {
-                        Label(message, systemImage: "exclamationmark.triangle.fill")
-                            .font(.body.weight(.semibold))
-                            .foregroundStyle(SeaGlassTheme.warning)
-                    } else {
+                    if model.hasSelectedPieces {
                         Label(
-                            "\(model.configuration.expectedPieceCount)개가 모두 선택되었습니다.",
+                            "선택한 \(model.includedPieces.count)개를 모두 배치합니다.",
                             systemImage: "checkmark.seal.fill"
                         )
                         .font(.body.weight(.semibold))
                         .foregroundStyle(SeaGlassTheme.oceanDark)
+                    } else {
+                        Label("배치에 사용할 바다유리를 눌러 선택해 주세요.", systemImage: "hand.tap.fill")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(SeaGlassTheme.warning)
                     }
-                    Text("잘못 인식된 윤곽만 눌러 제외할 수 있으며, 설정한 개수와 정확히 같을 때만 계산합니다.")
+                    Text("원하는 조각만 선택할 수 있습니다. 계산을 시작하면 선택한 조각 전체를 NFP와 민코프스키 합 기반 충돌 검사에 사용합니다.")
                         .font(.footnote)
                         .foregroundStyle(SeaGlassTheme.mutedInk)
+                    HStack(spacing: 10) {
+                        Button("모두 선택") { model.setAllPiecesIncluded(true) }
+                            .buttonStyle(.bordered)
+                        Button("선택 해제") { model.setAllPiecesIncluded(false) }
+                            .buttonStyle(.bordered)
+                    }
+                    .tint(SeaGlassTheme.ocean)
                     Spacer()
                     Button(action: model.startSolving) {
-                        Label("\(model.configuration.expectedPieceCount)개 모두 배치 계산", systemImage: "sparkles")
+                        Label("선택한 \(model.includedPieces.count)개 배치 계산", systemImage: "sparkles")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(PrimaryActionButtonStyle())
-                    .disabled(!model.hasExpectedPieceCount)
+                    .disabled(!model.hasSelectedPieces)
                     Button(action: model.retake) {
                         Label("다시 촬영", systemImage: "camera.rotate")
                             .frame(maxWidth: .infinity)
@@ -441,7 +447,7 @@ private struct ReviewScreen: View {
             }
             .frame(maxHeight: .infinity)
         }
-        .sensoryFeedback(.success, trigger: model.hasExpectedPieceCount)
+        .sensoryFeedback(.selection, trigger: model.includedPieces.count)
     }
 }
 
@@ -461,7 +467,7 @@ private struct PieceReviewCard: View {
                     Text(piece.label).font(.headline.weight(.bold))
                     Text("\(piece.size.width, specifier: "%.1f") × \(piece.size.height, specifier: "%.1f") mm")
                         .font(.subheadline.monospacedDigit())
-                    Text("인식 \(Int(piece.confidence * 100))%")
+                    Text("측정 재현성 \(Int(piece.confidence * 100))%")
                         .font(.caption)
                         .foregroundStyle(SeaGlassTheme.mutedInk)
                 }
@@ -611,7 +617,7 @@ private struct ResultScreen: View {
         VStack(spacing: 18) {
             ScreenHeader(
                 eyebrow: "4 · 결과",
-                title: "모든 \(model.configuration.expectedPieceCount)개를 사용한 추천 배치",
+                title: "선택한 \(model.includedPieces.count)개를 모두 사용한 추천 배치",
                 detail: recommendation?.explanation ?? "추천 배치를 준비했습니다."
             )
 
@@ -699,73 +705,116 @@ private struct SettingsScreen: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                Text("체험 조건")
-                    .font(.headline)
+            ZStack {
+                BlueAmbientBackground(reduceMotion: model.configuration.reduceMotion)
 
-                Stepper(value: expectedPieceCount, in: 1...20) {
-                    Text("사용할 바다유리: \(model.configuration.expectedPieceCount)개")
-                }
-                Text("촬영 후 이 개수와 정확히 일치해야 계산하며, 추천 배치에는 모든 조각을 사용합니다.")
-                    .font(.footnote)
-                    .foregroundStyle(SeaGlassTheme.mutedInk)
+                ScrollView {
+                    VStack(spacing: 20) {
+                        HStack(spacing: 16) {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 28, weight: .bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 58, height: 58)
+                                .background(SeaGlassTheme.ocean, in: RoundedRectangle(cornerRadius: 17))
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("운영 설정")
+                                    .font(.largeTitle.weight(.black))
+                                    .foregroundStyle(SeaGlassTheme.ink)
+                                Text("틀과 탐색 방식만 정합니다. 바다유리는 촬영 후 체험자가 직접 선택합니다.")
+                                    .foregroundStyle(SeaGlassTheme.mutedInk)
+                            }
+                            Spacer()
+                            Button("완료") { dismiss() }
+                                .buttonStyle(PrimaryActionButtonStyle())
+                        }
 
-                Divider()
+                        HStack(alignment: .top, spacing: 18) {
+                            SettingsPanel(
+                                icon: "circle.dashed",
+                                title: "원형 티코스터",
+                                detail: "실제 제작 틀의 안쪽 치수를 기준으로 설정하세요."
+                            ) {
+                                SettingsStepperRow(
+                                    title: "지름",
+                                    value: "\(Int(min(model.configuration.frameSize.width, model.configuration.frameSize.height))) mm",
+                                    binding: diameter,
+                                    range: 50...200,
+                                    step: 5
+                                )
+                                SettingsStepperRow(
+                                    title: "가장자리 여백",
+                                    value: String(format: "%.1f mm", model.configuration.edgeMargin),
+                                    binding: edgeMargin,
+                                    range: 0...12,
+                                    step: 0.5
+                                )
+                                SettingsStepperRow(
+                                    title: "조각 사이 간격",
+                                    value: String(format: "%.1f mm", model.configuration.pieceGap),
+                                    binding: pieceGap,
+                                    range: 0...8,
+                                    step: 0.5
+                                )
+                            }
 
-                Text("원형 티코스터")
-                    .font(.headline)
+                            SettingsPanel(
+                                icon: "point.3.filled.connected.trianglepath.dotted",
+                                title: "NFP 탐색",
+                                detail: "선택한 조각 수에 맞춰 후보 수가 자동으로 늘어납니다."
+                            ) {
+                                SettingsToggleRow(
+                                    title: "회전 허용",
+                                    detail: "여러 각도를 비교해 더 촘촘한 배치를 찾습니다.",
+                                    isOn: allowsRotation
+                                )
+                                Picker("후보 탐색량", selection: candidateBudget) {
+                                    ForEach(CandidateBudget.allCases) { budget in
+                                        Text(budget.title).tag(budget)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                                Text(model.configuration.candidateBudget.detail)
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(SeaGlassTheme.oceanDark)
+                                SettingsToggleRow(
+                                    title: "동작 줄이기",
+                                    detail: "배경과 화면 전환 애니메이션을 최소화합니다.",
+                                    isOn: reduceMotion
+                                )
+                            }
+                        }
 
-                Stepper(value: diameter, in: 50.0...200.0, step: 5.0) {
-                    Text("지름: \(Int(min(model.configuration.frameSize.width, model.configuration.frameSize.height))) mm")
-                }
-                Stepper(value: edgeMargin, in: 0.0...12.0, step: 0.5) {
-                    Text("틀 가장자리 여백: \(model.configuration.edgeMargin, specifier: "%.1f") mm")
-                }
-                Stepper(value: pieceGap, in: 0.0...8.0, step: 0.5) {
-                    Text("바다유리 사이 간격: \(model.configuration.pieceGap, specifier: "%.1f") mm")
-                }
+                        SettingsPanel(
+                            icon: "lock.shield.fill",
+                            title: "측정·개인정보·계산 원칙",
+                            detail: "정확성과 체험자 개인정보를 함께 지킵니다."
+                        ) {
+                            Label("AI는 색이 있는 투명·반투명·불투명 바다유리의 RGB 윤곽만 분리합니다.", systemImage: "camera.metering.matrix")
+                            Label("LiDAR 깊이·confidence map·카메라 내부 파라미터로 책상 평면과 실제 단위를 복원합니다.", systemImage: "sensor.tag.radiowaves.forward")
+                            Label("사진과 측정값은 기기 안에서만 처리하며 외부 서버로 보내지 않습니다.", systemImage: "iphone.and.arrow.forward")
+                            Label("배치 충돌 판정은 AI가 아니라 NFP와 민코프스키 합으로 수행합니다.", systemImage: "function")
+                        }
 
-                Divider()
-
-                Text("탐색")
-                    .font(.headline)
-
-                Toggle("회전 허용", isOn: allowsRotation)
-                Picker("후보 탐색량", selection: candidateBudget) {
-                    ForEach(CandidateBudget.allCases) { budget in
-                        Text("\(budget.title) · 최대 \(budget.evaluationLimit(for: model.configuration.expectedPieceCount).formatted())개").tag(budget)
+                        HStack {
+                            Button(role: .destructive) {
+                                model.configuration = .default
+                            } label: {
+                                Label("기본값으로 되돌리기", systemImage: "arrow.counterclockwise")
+                            }
+                            .buttonStyle(SecondaryActionButtonStyle())
+                            Spacer()
+                            Text("바다유리 개수는 촬영 뒤 선택 화면에서 결정합니다.")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(SeaGlassTheme.mutedInk)
+                        }
                     }
-                }
-                Toggle("동작 줄이기", isOn: reduceMotion)
-
-                Divider()
-
-                Text("측정 안내")
-                    .font(.headline)
-                Text("온디바이스 AI는 RGB 영상에서 색이 있는 투명·반투명·불투명 바다유리 인스턴스만 분리하고, LiDAR는 책상 평면과 실제 단위를 복원합니다. 촬영 영상은 외부 서버로 전송하지 않습니다. 배치 단계는 AI가 아니라 NFP와 민코프스키 합으로 충돌을 판정합니다.")
-
-                Divider()
-
-                Button("기본값으로 되돌리기", role: .destructive) {
-                    model.configuration = .default
+                    .padding(28)
                 }
             }
-            .navigationTitle("운영 설정")
-            .tint(SeaGlassTheme.ocean)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("완료") { dismiss() }
-                }
-            }
+            .toolbar(.hidden, for: .navigationBar)
         }
     }
 
-    private var expectedPieceCount: Binding<Int> {
-        Binding(
-            get: { model.configuration.expectedPieceCount },
-            set: { model.configuration.expectedPieceCount = min(20, max(1, $0)) }
-        )
-    }
     private var diameter: Binding<Double> {
         Binding(
             get: { min(model.configuration.frameSize.width, model.configuration.frameSize.height) },
@@ -788,5 +837,89 @@ private struct SettingsScreen: View {
     }
     private var reduceMotion: Binding<Bool> {
         Binding(get: { model.configuration.reduceMotion }, set: { model.configuration.reduceMotion = $0 })
+    }
+}
+
+private struct SettingsPanel<Content: View>: View {
+    let icon: String
+    let title: String
+    let detail: String
+    let content: Content
+
+    init(
+        icon: String,
+        title: String,
+        detail: String,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.icon = icon
+        self.title = title
+        self.detail = detail
+        self.content = content()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: icon)
+                    .font(.title3.weight(.bold))
+                    .foregroundStyle(SeaGlassTheme.ocean)
+                    .frame(width: 42, height: 42)
+                    .background(SeaGlassTheme.mint.opacity(0.72), in: RoundedRectangle(cornerRadius: 12))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title)
+                        .font(.title3.weight(.black))
+                        .foregroundStyle(SeaGlassTheme.ink)
+                    Text(detail)
+                        .font(.footnote)
+                        .foregroundStyle(SeaGlassTheme.mutedInk)
+                }
+            }
+            Divider()
+            content
+                .font(.subheadline)
+                .foregroundStyle(SeaGlassTheme.ink)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .boothCard(padding: 20)
+    }
+}
+
+private struct SettingsStepperRow: View {
+    let title: String
+    let value: String
+    @Binding var binding: Double
+    let range: ClosedRange<Double>
+    let step: Double
+
+    var body: some View {
+        Stepper(value: $binding, in: range, step: step) {
+            HStack {
+                Text(title).fontWeight(.semibold)
+                Spacer()
+                Text(value)
+                    .font(.body.monospacedDigit().weight(.bold))
+                    .foregroundStyle(SeaGlassTheme.oceanDark)
+            }
+        }
+        .tint(SeaGlassTheme.ocean)
+    }
+}
+
+private struct SettingsToggleRow: View {
+    let title: String
+    let detail: String
+    @Binding var isOn: Bool
+
+    var body: some View {
+        Toggle(isOn: $isOn) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).fontWeight(.semibold)
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(SeaGlassTheme.mutedInk)
+            }
+        }
+        .tint(SeaGlassTheme.ocean)
     }
 }

@@ -52,7 +52,8 @@ final class DemoCaptureService: ExperienceCaptureService {
             MillimeterSize(width: 18, height: 25)
         ]
         let colors = SeaGlassColorToken.allCases
-        let pieces = (0..<configuration.expectedPieceCount).map { index in
+        let demoPieceCount = 8
+        let pieces = (0..<demoPieceCount).map { index in
             RecognizedSeaGlass(
                 label: "바다유리 \(index + 1)",
                 size: sizes[index % sizes.count],
@@ -66,7 +67,7 @@ final class DemoCaptureService: ExperienceCaptureService {
             pieces: pieces,
             measuredArea: MillimeterSize(width: 240, height: 180),
             capturedAt: Date(),
-            sourceDescription: "설정한 \(configuration.expectedPieceCount)개를 사용하는 데모 데이터"
+            sourceDescription: "촬영 후 원하는 조각을 선택하는 8개 데모 데이터"
         )
     }
 }

@@ -145,7 +145,6 @@ struct ExperienceConfiguration: Codable, Equatable, Sendable {
     var frameSize: MillimeterSize = .coasterDefault
     var edgeMargin: Double = 3
     var pieceGap: Double = 1.5
-    var expectedPieceCount: Int = 6
     var allowsRotation = true
     var candidateBudget: CandidateBudget = .balanced
     var reduceMotion = false
@@ -154,7 +153,6 @@ struct ExperienceConfiguration: Codable, Equatable, Sendable {
         frameSize: MillimeterSize = .coasterDefault,
         edgeMargin: Double = 3,
         pieceGap: Double = 1.5,
-        expectedPieceCount: Int = 6,
         allowsRotation: Bool = true,
         candidateBudget: CandidateBudget = .balanced,
         reduceMotion: Bool = false
@@ -162,7 +160,6 @@ struct ExperienceConfiguration: Codable, Equatable, Sendable {
         self.frameSize = frameSize
         self.edgeMargin = edgeMargin
         self.pieceGap = pieceGap
-        self.expectedPieceCount = min(20, max(1, expectedPieceCount))
         self.allowsRotation = allowsRotation
         self.candidateBudget = candidateBudget
         self.reduceMotion = reduceMotion
@@ -172,7 +169,6 @@ struct ExperienceConfiguration: Codable, Equatable, Sendable {
         case frameSize
         case edgeMargin
         case pieceGap
-        case expectedPieceCount
         case allowsRotation
         case candidateBudget
         case reduceMotion
@@ -184,7 +180,6 @@ struct ExperienceConfiguration: Codable, Equatable, Sendable {
             frameSize: try values.decodeIfPresent(MillimeterSize.self, forKey: .frameSize) ?? .coasterDefault,
             edgeMargin: try values.decodeIfPresent(Double.self, forKey: .edgeMargin) ?? 3,
             pieceGap: try values.decodeIfPresent(Double.self, forKey: .pieceGap) ?? 1.5,
-            expectedPieceCount: try values.decodeIfPresent(Int.self, forKey: .expectedPieceCount) ?? 6,
             allowsRotation: try values.decodeIfPresent(Bool.self, forKey: .allowsRotation) ?? true,
             candidateBudget: try values.decodeIfPresent(CandidateBudget.self, forKey: .candidateBudget) ?? .balanced,
             reduceMotion: try values.decodeIfPresent(Bool.self, forKey: .reduceMotion) ?? false
@@ -227,7 +222,6 @@ enum ExperienceServiceError: LocalizedError {
     case noStablePlane
     case noContours
     case noPieces
-    case pieceCountMismatch(expected: Int, actual: Int)
     case notAllPiecesFit(expected: Int, placed: Int)
     case calculationFailed
 
@@ -245,8 +239,6 @@ enum ExperienceServiceError: LocalizedError {
             "색이 있는 바다유리를 찾지 못했어요. 조각이 서로 닿지 않게 놓고, 손과 다른 물건을 치운 뒤 조각 전체가 측정 영역 안에 보이도록 다시 촬영해 주세요."
         case .noPieces:
             "계산에 사용할 바다유리를 한 개 이상 선택해 주세요."
-        case let .pieceCountMismatch(expected, actual):
-            "운영 설정은 바다유리 \(expected)개입니다. 현재 계산에 포함된 조각은 \(actual)개예요. 정확히 \(expected)개를 선택하거나 다시 촬영해 주세요."
         case let .notAllPiecesFit(expected, placed):
             "바다유리 \(expected)개를 원형 티코스터 안에 모두 배치할 수 있는 안을 찾지 못했습니다(현재 최고 \(placed)개). 티코스터 지름이나 조각 사이 간격을 확인하고, 회전 허용 또는 ‘더 꼼꼼히’를 선택한 뒤 다시 계산해 주세요."
         case .calculationFailed:

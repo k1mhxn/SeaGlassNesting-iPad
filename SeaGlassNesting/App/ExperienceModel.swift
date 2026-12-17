@@ -34,18 +34,8 @@ final class ExperienceModel: ObservableObject {
         recognitionDraft?.pieces.filter(\.isIncluded) ?? []
     }
 
-    var hasExpectedPieceCount: Bool {
-        includedPieces.count == configuration.expectedPieceCount
-    }
-
-    var pieceCountValidationMessage: String? {
-        let expected = configuration.expectedPieceCount
-        let actual = includedPieces.count
-        guard actual != expected else { return nil }
-        if actual < expected {
-            return "설정한 \(expected)개보다 \(expected - actual)개 부족합니다. 바다유리를 다시 펼쳐 촬영해 주세요."
-        }
-        return "설정한 \(expected)개보다 \(actual - expected)개 많습니다. 잘못 인식된 윤곽만 눌러 제외해 주세요."
+    var hasSelectedPieces: Bool {
+        !includedPieces.isEmpty
     }
 
     var isDemo: Bool {
@@ -80,7 +70,13 @@ final class ExperienceModel: ObservableObject {
 
         do {
             try await captureService.prepare()
-            recognitionDraft = try await captureService.capture(configuration: configuration)
+            var draft = try await captureService.capture(configuration: configuration)
+            // Selection is a deliberate visitor action after recognition. The
+            // solver receives exactly this selected subset and no preset count.
+            for index in draft.pieces.indices {
+                draft.pieces[index].isIncluded = false
+            }
+            recognitionDraft = draft
             step = .review
         } catch is CancellationError {
             return
@@ -92,6 +88,14 @@ final class ExperienceModel: ObservableObject {
     func togglePiece(_ id: UUID) {
         guard let index = recognitionDraft?.pieces.firstIndex(where: { $0.id == id }) else { return }
         recognitionDraft?.pieces[index].isIncluded.toggle()
+    }
+
+    func setAllPiecesIncluded(_ included: Bool) {
+        guard var draft = recognitionDraft else { return }
+        for index in draft.pieces.indices {
+            draft.pieces[index].isIncluded = included
+        }
+        recognitionDraft = draft
     }
 
     func updatePiece(_ piece: RecognizedSeaGlass) {
@@ -112,14 +116,6 @@ final class ExperienceModel: ObservableObject {
             errorMessage = ExperienceServiceError.noPieces.localizedDescription
             return
         }
-        guard hasExpectedPieceCount else {
-            errorMessage = ExperienceServiceError.pieceCountMismatch(
-                expected: configuration.expectedPieceCount,
-                actual: includedPieces.count
-            ).localizedDescription
-            return
-        }
-
         solvingTask?.cancel()
         errorMessage = nil
         recommendation = nil
