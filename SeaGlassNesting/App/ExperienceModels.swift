@@ -238,9 +238,9 @@ enum ExperienceServiceError: LocalizedError {
         case .lidarUnsupported:
             "이 기기에서는 LiDAR 깊이 측정을 사용할 수 없습니다. iPad Pro LiDAR 모델인지 확인해 주세요."
         case .trackingNotReady:
-            "카메라 추적이 아직 안정되지 않았어요. iPad를 잠시 멈춘 뒤 다시 촬영해 주세요."
+            "카메라 추적이 아직 안정되지 않았어요. Apple 측정 앱처럼 iPad를 천천히 좌우로 움직여 책상과 주변을 먼저 스캔한 뒤 다시 촬영해 주세요."
         case .noStablePlane:
-            "LiDAR 깊이에서 책상 평면을 복원하지 못했어요. 카메라에 책상이 넓게 보이도록 iPad를 35~70 cm 높이에서 평행하게 1초간 멈춘 뒤 다시 촬영해 주세요."
+            "측정 기준면을 아직 충분히 안정화하지 못했어요. iPad를 천천히 움직여 책상을 2~3초 스캔하고, 책상이 화면에 넓게 보이도록 30~90 cm 위에서 평행하게 멈춘 뒤 다시 촬영해 주세요."
         case .noContours:
             "색이 있는 바다유리를 찾지 못했어요. 조각이 서로 닿지 않게 놓고, 손과 다른 물건을 치운 뒤 조각 전체가 측정 영역 안에 보이도록 다시 촬영해 주세요."
         case .noPieces:

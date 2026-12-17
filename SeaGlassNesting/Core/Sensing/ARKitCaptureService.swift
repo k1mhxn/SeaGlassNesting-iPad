@@ -30,22 +30,33 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
             let configuration = ARWorldTrackingConfiguration()
             configuration.worldAlignment = .gravity
             configuration.planeDetection = [.horizontal]
+            // Apple's depth samples request both products. Raw scene depth keeps
+            // the current-frame geometry while smoothed depth fills sparse LiDAR
+            // returns and damps reflective-table noise across neighboring frames.
+            configuration.frameSemantics.insert(.sceneDepth)
             if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) {
                 configuration.frameSemantics.insert(.smoothedSceneDepth)
-            } else {
-                configuration.frameSemantics.insert(.sceneDepth)
             }
             configuration.environmentTexturing = .none
             session.run(configuration, options: [.resetTracking, .removeExistingAnchors])
             hasStarted = true
         }
 
-        // Give a newly started session a short opportunity to produce its first
-        // synchronized RGB/depth frame. Plane readiness is checked again at capture.
-        for _ in 0..<20 where session.currentFrame == nil {
+        // Match Measure's scan-first workflow: do not call the session ready just
+        // because one RGB frame exists. Give VIO and LiDAR time to agree on gravity,
+        // camera intrinsics and at least one synchronized depth product.
+        var hasSynchronizedDepth = false
+        for _ in 0..<30 {
+            if let frame = session.currentFrame,
+               case .normal = frame.camera.trackingState,
+               frame.sceneDepth != nil || frame.smoothedSceneDepth != nil {
+                hasSynchronizedDepth = true
+                break
+            }
             try await Task.sleep(nanoseconds: 100_000_000)
         }
         guard session.currentFrame != nil else { throw ExperienceServiceError.captureUnavailable }
+        guard hasSynchronizedDepth else { throw ExperienceServiceError.trackingNotReady }
     }
 
     func capture(configuration: ExperienceConfiguration) async throws -> RecognitionDraft {
@@ -73,7 +84,7 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
             }
 
             let exactCount = successful.filter { $0.draft.pieces.count == expectedCount }
-            let measurements = exactCount.count >= 4 ? exactCount : successful
+            let measurements = exactCount.count >= 3 ? exactCount : successful
             guard let best = measurements.max(by: { lhs, rhs in
                 lhs.selectionScore(expectedCount: expectedCount)
                     < rhs.selectionScore(expectedCount: expectedCount)
@@ -103,33 +114,34 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
         var captures: [ReadyCapture] = []
         var lastTimestamp = -Double.greatestFiniteMagnitude
 
-        for _ in 0..<70 {
+        for _ in 0..<85 {
             try Task.checkCancellation()
             if let frame = session.currentFrame,
                case .normal = frame.camera.trackingState,
                frame.timestamp > lastTimestamp + 0.025,
-               let depth = frame.smoothedSceneDepth ?? frame.sceneDepth,
-               let deskPlane = Self.deskPlane(in: frame, depth: depth),
+               let deskPlane = Self.deskPlane(in: frame),
                Self.isMeasurementPoseAcceptable(frame: frame, plane: deskPlane.transform) {
+                let depthQuality = (frame.smoothedSceneDepth ?? frame.sceneDepth)
+                    .map(DepthQualityEvaluator.evaluate) ?? 0
                 captures.append(
                     ReadyCapture(
                         frame: frame,
                         planeTransform: deskPlane.transform,
                         planeSource: deskPlane.source,
-                        depthQuality: DepthQualityEvaluator.evaluate(depth)
+                        depthQuality: depthQuality
                     )
                 )
                 lastTimestamp = frame.timestamp
-                // Nine synchronized observations let us reject camera motion
+                // Eleven synchronized observations let us choose a stable subset
                 // and reflective-depth outliers before reporting millimeters.
-                if captures.count == 9 { break }
+                if captures.count == 11 { break }
             }
             try await Task.sleep(nanoseconds: 70_000_000)
         }
 
-        if captures.count >= 5,
+        if captures.count >= 3,
            let stable = Self.stabilizedPlaneCaptures(captures),
-           stable.count >= 5 {
+           stable.count >= 3 {
             return stable
         }
         guard let frame = session.currentFrame else {
@@ -148,11 +160,11 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
         let heights = captures.map { $0.planeTransform.columns.3.y }.sorted()
         guard !heights.isEmpty else { return nil }
         let medianHeight = heights[heights.count / 2]
-        let inliers = captures.filter {
-            abs($0.planeTransform.columns.3.y - medianHeight) <= 0.0045
+        let heightInliers = captures.filter {
+            abs($0.planeTransform.columns.3.y - medianHeight) <= 0.012
         }
-        guard inliers.count >= 5 else { return nil }
-        let referenceCamera = inliers[inliers.count / 2].frame.camera.transform
+        guard heightInliers.count >= 3 else { return nil }
+        let referenceCamera = heightInliers[heightInliers.count / 2].frame.camera.transform
         let referencePosition = SIMD3<Float>(
             referenceCamera.columns.3.x,
             referenceCamera.columns.3.y,
@@ -163,7 +175,10 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
             referenceCamera.columns.2.y,
             referenceCamera.columns.2.z
         ))
-        let motionStable = inliers.allSatisfy { capture in
+        // A finger tap inevitably moves an iPad a little. Keep the observations
+        // that agree with the median pose instead of rejecting the whole burst
+        // because one frame crossed an unrealistically tight threshold.
+        let poseInliers = heightInliers.filter { capture in
             let camera = capture.frame.camera.transform
             let position = SIMD3<Float>(
                 camera.columns.3.x,
@@ -175,14 +190,16 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
                 camera.columns.2.y,
                 camera.columns.2.z
             ))
-            return simd_distance(position, referencePosition) <= 0.012
-                && simd_dot(forward, referenceForward) >= 0.998
+            return simd_distance(position, referencePosition) <= 0.035
+                && simd_dot(forward, referenceForward) >= 0.990
         }
-        guard motionStable else { return nil }
-        return inliers.map { capture in
+        guard poseInliers.count >= 3 else { return nil }
+        let stableHeights = poseInliers.map { $0.planeTransform.columns.3.y }.sorted()
+        let consensusHeight = stableHeights[stableHeights.count / 2]
+        return poseInliers.map { capture in
             var transform = capture.planeTransform
             var origin = transform.columns.3
-            origin.y = medianHeight
+            origin.y = consensusHeight
             transform.columns.3 = origin
             return ReadyCapture(
                 frame: capture.frame,
@@ -198,18 +215,43 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
         let source: String
     }
 
-    private static func deskPlane(in frame: ARFrame, depth: ARDepthData) -> DeskPlane? {
-        let lidarTransform = DepthDeskPlaneEstimator.estimate(frame: frame, depth: depth)
-        // The modal LiDAR desk height is synchronized with the exact RGB frame
-        // used for recognition. Prefer it over a persistent plane anchor whose
-        // vertical position may lag after the iPad or table moves.
-        if let lidarTransform {
-            return DeskPlane(transform: lidarTransform, source: "LiDAR 동기 평면")
+    private static func deskPlane(in frame: ARFrame) -> DeskPlane? {
+        let rawTransform = frame.sceneDepth.flatMap {
+            DepthDeskPlaneEstimator.estimate(frame: frame, depth: $0)
         }
-        if let anchor = bestDeskPlane(in: frame) {
-            return DeskPlane(transform: anchor.transform, source: "ARKit 평면 보조")
+        let smoothedTransform = frame.smoothedSceneDepth.flatMap {
+            DepthDeskPlaneEstimator.estimate(frame: frame, depth: $0)
         }
-        return nil
+        let anchorTransform = bestDeskPlane(in: frame)?.transform
+
+        // Fuse sources only when they describe the same physical surface. This
+        // preserves the synchronized LiDAR scale while an AR plane contributes
+        // temporal stability, exactly where a blank or glossy table is difficult.
+        let candidates = [rawTransform, smoothedTransform, anchorTransform].compactMap { $0 }
+        guard !candidates.isEmpty else { return nil }
+        let heights = candidates.map { $0.columns.3.y }.sorted()
+        let centerHeight = heights[heights.count / 2]
+        let agreeing = candidates.filter { abs($0.columns.3.y - centerHeight) <= 0.025 }
+        guard !agreeing.isEmpty else { return nil }
+        let fusedHeights = agreeing.map { $0.columns.3.y }.sorted()
+        let fusedHeight = fusedHeights[fusedHeights.count / 2]
+        var transform = rawTransform ?? smoothedTransform ?? anchorTransform!
+        var origin = transform.columns.3
+        origin.y = fusedHeight
+        transform.columns.3 = origin
+        let source: String
+        if rawTransform != nil, smoothedTransform != nil, anchorTransform != nil {
+            source = "ARKit·LiDAR 3중 평면"
+        } else if rawTransform != nil, smoothedTransform != nil {
+            source = "LiDAR 원시·평활 융합"
+        } else if anchorTransform != nil, (rawTransform != nil || smoothedTransform != nil) {
+            source = "ARKit·LiDAR 융합"
+        } else if anchorTransform != nil {
+            source = "ARKit 추적 평면"
+        } else {
+            source = "LiDAR 동기 평면"
+        }
+        return DeskPlane(transform: transform, source: source)
     }
 
     /// Bad geometry should be rejected rather than returned as a confident but
@@ -227,9 +269,9 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
             camera.columns.2.z
         ))
         let downwardAlignment = simd_dot(forward, SIMD3<Float>(0, -1, 0))
-        return cameraHeight >= 0.35
-            && cameraHeight <= 0.70
-            && downwardAlignment >= 0.96
+        return cameraHeight >= 0.30
+            && cameraHeight <= 0.90
+            && downwardAlignment >= 0.94
     }
 
     private static func bestDeskPlane(in frame: ARFrame) -> ARPlaneAnchor? {
@@ -247,7 +289,10 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
                 plane.transform.columns.3.z
             )
             let distance = simd_distance(cameraPosition, position)
-            return area >= 0.015 && distance >= 0.18 && distance <= 1.6
+            // Early in the scan ARKit may expose only a small seed extent.
+            // Its metric transform is already useful; do not wait for a large
+            // rectangle before allowing it to stabilize sparse LiDAR depth.
+            return area >= 0.006 && distance >= 0.16 && distance <= 1.8
         }
 
         return planes.max { lhs, rhs in
@@ -364,20 +409,18 @@ private enum DepthDeskPlaneEstimator {
         let confidencePixels = confidenceBase?.assumingMemoryBound(to: UInt8.self)
         let confidenceStride = confidenceMap.map { CVPixelBufferGetBytesPerRow($0) } ?? 0
 
-        var heights: [Float] = []
-        heights.reserveCapacity(2_000)
+        var allHeights: [Float] = []
+        var trustedHeights: [Float] = []
+        allHeights.reserveCapacity(2_000)
+        trustedHeights.reserveCapacity(2_000)
         let xRange = (width / 10)..<(width * 9 / 10)
         let yRange = (height / 10)..<(height * 9 / 10)
         let step = max(2, min(width, height) / 70)
 
         for y in stride(from: yRange.lowerBound, to: yRange.upperBound, by: step) {
             for x in stride(from: xRange.lowerBound, to: xRange.upperBound, by: step) {
-                if let confidencePixels,
-                   confidencePixels[y * confidenceStride + x] < UInt8(ARConfidenceLevel.medium.rawValue) {
-                    continue
-                }
                 let value = depthPixels[y * depthStride + x]
-                guard value.isFinite, value >= 0.22, value <= 1.60 else { continue }
+                guard value.isFinite, value >= 0.18, value <= 1.80 else { continue }
 
                 let cameraPoint = SIMD4<Float>(
                     (Float(x) - cx) / fx * value,
@@ -386,27 +429,37 @@ private enum DepthDeskPlaneEstimator {
                     1
                 )
                 let worldPoint = frame.camera.transform * cameraPoint
-                heights.append(worldPoint.y)
+                allHeights.append(worldPoint.y)
+                let hasTrustedConfidence = confidencePixels.map {
+                    $0[y * confidenceStride + x] >= UInt8(ARConfidenceLevel.medium.rawValue)
+                } ?? true
+                if hasTrustedConfidence {
+                    trustedHeights.append(worldPoint.y)
+                }
             }
         }
 
-        guard heights.count >= 80 else { return nil }
-        // Two-millimeter bins preserve the absolute scale while still grouping
-        // the normal noise of smoothed scene depth. Among substantial modes,
-        // choose the lowest world-space surface: colored pieces sit above the
-        // desk and therefore cannot accidentally become the reference plane.
-        let binWidth: Float = 0.002
+        // Polished, white and transparent scenes frequently receive low LiDAR
+        // confidence even though their depth samples are metrically useful. Use
+        // medium/high samples when enough exist, otherwise fall back to every
+        // finite sample and let robust consensus reject outliers.
+        let heights = trustedHeights.count >= 35 ? trustedHeights : allHeights
+        guard heights.count >= 24 else { return nil }
+        let binWidth: Float = 0.004
         var bins: [Int: Int] = [:]
         for height in heights {
             bins[Int((height / binWidth).rounded()), default: 0] += 1
         }
-        guard let maximumBinCount = bins.values.max() else { return nil }
-        let substantialBins = bins.filter { $0.value >= max(8, Int(Double(maximumBinCount) * 0.38)) }
-        guard let modalBin = substantialBins.keys.min() else { return nil }
+        // The desk occupies the largest image region. Selecting the actual mode,
+        // rather than the lowest merely-substantial bin, prevents a sparse bad
+        // reflection below the desk from inflating every measured dimension.
+        guard let modalBin = bins.max(by: { lhs, rhs in
+            if lhs.value == rhs.value { return lhs.key > rhs.key }
+            return lhs.value < rhs.value
+        })?.key else { return nil }
         let modalHeight = Float(modalBin) * binWidth
-        let inliers = heights.filter { abs($0 - modalHeight) <= 0.006 }
-        guard inliers.count >= 60,
-              Double(inliers.count) / Double(heights.count) >= 0.34 else { return nil }
+        let inliers = heights.filter { abs($0 - modalHeight) <= 0.012 }
+        guard inliers.count >= max(18, Int(Double(heights.count) * 0.12)) else { return nil }
 
         let sorted = inliers.sorted()
         let deskHeight = sorted[sorted.count / 2]

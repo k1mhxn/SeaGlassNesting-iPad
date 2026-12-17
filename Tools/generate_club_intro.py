@@ -25,14 +25,17 @@ import pymupdf
 from PIL import Image
 
 
-WIDTH = 1280
-HEIGHT = 720
+# Native 12.9-inch iPad Pro landscape raster. The earlier 1280x720 export was
+# enlarged by AVPlayerLayer on a 2732x2048 display, softening the logo's many
+# one-to-three-pixel diagonals. A 4:3 source also avoids aspect-fill cropping.
+WIDTH = 2732
+HEIGHT = 2048
 FPS = 30
 DURATION = 4.9
 BACKGROUND = (255, 255, 255, 255)
 OFFICIAL_BLUE = (29, 41, 116)
-SOURCE_SCALE = 4.0
-FINAL_SIZE = 492
+SOURCE_SCALE = 8.0
+FINAL_SIZE = 1400
 
 
 def clamp(value: float, low: float = 0.0, high: float = 1.0) -> float:
@@ -300,11 +303,20 @@ def write_video(
         (WIDTH, HEIGHT),
         fps=FPS,
         codec="libx264",
+        # 2732 is divisible by four (and valid for H.264) but not by the
+        # conservative imageio default of sixteen. Keep the native iPad width
+        # instead of silently resampling it to 2736 pixels.
+        macro_block_size=4,
         pix_fmt_in="rgb24",
         pix_fmt_out="yuv420p",
         output_params=[
             "-preset", "slow",
-            "-crf", "12",
+            "-tune", "animation",
+            "-crf", "8",
+            "-profile:v", "high",
+            "-level", "5.1",
+            "-maxrate", "24M",
+            "-bufsize", "48M",
             "-movflags", "+faststart",
             "-color_range", "tv",
             "-colorspace", "bt709",

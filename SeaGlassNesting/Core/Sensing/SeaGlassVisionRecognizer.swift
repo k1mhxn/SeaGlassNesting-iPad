@@ -71,8 +71,8 @@ struct VisionSeaGlassAnalyzer {
         /// asking the visitor to hold the iPad still and capture again.
         func hasStableDimensions(
             using analyses: [Analysis],
-            minimumObservations: Int = 4,
-            maximumRelativeMAD: Double = 0.035
+            minimumObservations: Int = 3,
+            maximumRelativeMAD: Double = 0.08
         ) -> Bool {
             guard analyses.count >= minimumObservations else { return false }
             for index in draft.pieces.indices where index < imageCenters.count {
@@ -83,7 +83,7 @@ struct VisionSeaGlassAnalyzer {
                     guard let match = analysis.imageCenters.enumerated().min(by: {
                         $0.element.distance(to: referenceCenter)
                             < $1.element.distance(to: referenceCenter)
-                    }), match.element.distance(to: referenceCenter) <= 0.075,
+                    }), match.element.distance(to: referenceCenter) <= 0.10,
                     match.offset < analysis.draft.pieces.count else { continue }
                     widths.append(analysis.draft.pieces[match.offset].size.width)
                     heights.append(analysis.draft.pieces[match.offset].size.height)

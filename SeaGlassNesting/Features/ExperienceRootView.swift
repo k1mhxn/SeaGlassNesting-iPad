@@ -172,7 +172,7 @@ private struct CaptureScreen: View {
             ScreenHeader(
                 eyebrow: "1 · 책상 위에서 바로 측정",
                 title: "바다유리를 책상 위에 펼쳐 주세요",
-                detail: "색이 있는 \(model.configuration.expectedPieceCount)개를 서로 2 cm 이상 떨어뜨리고, iPad를 책상 위 35~70 cm에서 평행하게 1초간 멈춰 주세요.",
+                detail: "색이 있는 \(model.configuration.expectedPieceCount)개를 서로 2 cm 이상 떨어뜨리세요. 먼저 iPad를 천천히 움직여 책상을 2~3초 스캔하고, 30~90 cm 위에서 평행하게 멈춘 뒤 촬영해 주세요.",
                 onBack: model.startOver
             )
 
