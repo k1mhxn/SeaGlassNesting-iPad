@@ -11,10 +11,6 @@ import Vision
 
 enum ScanMotionCue: Hashable {
     case settle
-    case left
-    case right
-    case away
-    case toward
     case raise
     case lower
     case level
@@ -23,15 +19,7 @@ enum ScanMotionCue: Hashable {
     var instruction: String {
         switch self {
         case .settle:
-            "조각을 중앙에 두고 iPad를 책상과 평행하게 맞춰 주세요"
-        case .left:
-            "조각을 계속 보이게 하며 iPad를 왼쪽으로 3~5 cm 이동하세요"
-        case .right:
-            "조각을 계속 보이게 하며 iPad를 오른쪽으로 3~5 cm 이동하세요"
-        case .away:
-            "조각을 계속 보이게 하며 iPad를 화면 위쪽으로 3~5 cm 이동하세요"
-        case .toward:
-            "조각을 계속 보이게 하며 iPad를 화면 아래쪽으로 3~5 cm 이동하세요"
+            "조각을 중앙에 두고 iPad를 움직이지 않은 채 책상과 평행하게 유지해 주세요"
         case .raise:
             "너무 가깝습니다. iPad를 책상에서 30 cm 이상 올려 주세요"
         case .lower:
@@ -39,7 +27,7 @@ enum ScanMotionCue: Hashable {
         case .level:
             "기울기가 큽니다. iPad 화면을 책상과 거의 평행하게 맞춰 주세요"
         case .hold:
-            "충분한 시점을 모았습니다. 중앙에서 잠시 멈춰 주세요"
+            "좋습니다. 같은 위치와 각도를 그대로 유지해 주세요"
         }
     }
 }
@@ -53,13 +41,13 @@ private struct DeskPlane {
 
 @MainActor
 final class ARKitCaptureService: NSObject, ObservableObject, ExperienceCaptureService {
-    let sourceName = "온디바이스 AI 인식 · LiDAR 실측"
+    let sourceName = "RGB AI 윤곽 · LiDAR 정지 연속 실측"
     let isDemo = false
     let session = ARSession()
 
     @Published private(set) var scanProgress = 0.0
     @Published private(set) var acceptedViewCount = 0
-    @Published private(set) var scanGuidance = "버튼을 누른 뒤 iPad를 천천히 움직여 주세요"
+    @Published private(set) var scanGuidance = "버튼을 누른 뒤 iPad를 움직이지 말고 잠시 고정해 주세요"
     @Published private(set) var scanMotionCue: ScanMotionCue = .settle
     @Published private(set) var isAnalyzingScan = false
 
@@ -123,25 +111,32 @@ final class ARKitCaptureService: NSObject, ObservableObject, ExperienceCaptureSe
             let successful = try await captureReadyAnalyses()
             scanProgress = 0.97
             scanMotionCue = .hold
-            scanGuidance = "촬영 완료 · 여러 시점의 윤곽과 LiDAR 치수를 분석하고 있습니다"
+            scanGuidance = "촬영 완료 · 정지 연속 프레임의 윤곽과 LiDAR 치수를 합치는 중입니다"
             isAnalyzingScan = true
             let draft = try await Task.detached(priority: .userInitiated) {
-                // Every view may miss a transparent edge. Piece tracks are therefore
-                // built from all successful views in the shared desk coordinate
+                // A transparent edge may disappear in an individual frame. Piece tracks
+                // are therefore built from the stationary burst in one desk coordinate
                 // system instead of requiring every frame to report the same count.
-                guard successful.count >= 5,
+                guard successful.count >= 8,
                       let best = successful.max(by: { lhs, rhs in
                     lhs.selectionScore() < rhs.selectionScore()
                 }) else {
                     throw ExperienceServiceError.noContours
                 }
-                guard best.hasStableDimensions(using: successful) else {
+                let stabilized = best.stabilizedDraft(using: successful)
+                guard !stabilized.pieces.isEmpty else {
+                    throw ExperienceServiceError.noContours
+                }
+                guard best.hasStableDimensions(
+                    using: successful,
+                    stabilizedPieceCount: stabilized.pieces.count
+                ) else {
                     throw ExperienceServiceError.noStablePlane
                 }
-                return best.stabilizedDraft(using: successful)
+                return stabilized
             }.value
             scanProgress = 1
-            scanGuidance = "여러 시점의 윤곽과 LiDAR 축척을 합쳤습니다"
+            scanGuidance = "고정된 여러 프레임의 RGB 윤곽과 LiDAR 축척을 합쳤습니다"
             isAnalyzingScan = false
             pause(preserveCompletedState: true)
             return draft
@@ -151,10 +146,10 @@ final class ARKitCaptureService: NSObject, ObservableObject, ExperienceCaptureSe
         }
     }
 
-    /// Collects two stable RGB/depth frames at each of five deliberate poses.
-    /// Each accepted frame is analyzed immediately and released. Retaining ten
-    /// ARFrames also retained ten camera/depth CVPixelBuffers, which exhausted
-    /// ARKit's capture pool and made `currentFrame` stop advancing mid-scan.
+    /// Builds one metric desk coordinate system, then samples a stationary burst.
+    /// RGB supplies the high-resolution contour while LiDAR supplies the plane,
+    /// metric scale and reliable top-surface offsets. Each ARFrame is analyzed
+    /// immediately and released so the camera/depth buffer pool cannot stall.
     private func captureReadyAnalyses() async throws -> [VisionSeaGlassAnalyzer.Analysis] {
         var analyses: [VisionSeaGlassAnalyzer.Analysis] = []
         let generation = beginScanGeneration()
@@ -163,125 +158,29 @@ final class ARKitCaptureService: NSObject, ObservableObject, ExperienceCaptureSe
         scanProgress = 0
         acceptedViewCount = 0
         isAnalyzingScan = false
-        scanGuidance = "책상 기준면을 고정하는 중입니다. 중앙에서 잠시 멈춰 주세요"
+        scanGuidance = "1단계 · iPad를 움직이지 마세요. 책상 평면을 여러 깊이 프레임으로 보정합니다"
         scanMotionCue = .settle
 
-        let initialDeadline = Date().addingTimeInterval(10)
-        var referencePose: ScanReference?
+        let calibrationDeadline = Date().addingTimeInterval(12)
+        let calibrationSampleTarget = 9
         var planeSamples: [DeskPlane] = []
-        var lastReferenceTimestamp = -Double.greatestFiniteMagnitude
-        while Date() < initialDeadline {
-            try ensureScanIsActive(generation)
-            guard let frame = session.currentFrame,
-                  case .normal = frame.camera.trackingState,
-                  frame.sceneDepth != nil || frame.smoothedSceneDepth != nil else {
-                try await Task.sleep(nanoseconds: 120_000_000)
-                continue
-            }
-            if let plane = await estimateDeskPlane(for: frame),
-               Self.poseCorrection(frame: frame, plane: plane.transform) == nil {
-                referencePose = ScanReference(frame: frame)
-                if frame.timestamp > lastReferenceTimestamp + 0.08 {
-                    planeSamples.append(plane)
-                    lastReferenceTimestamp = frame.timestamp
-                }
-                if planeSamples.count >= 5 { break }
-            }
-            try await Task.sleep(nanoseconds: 100_000_000)
-        }
-
-        guard let referencePose,
-              let referencePlane = Self.consensusDeskPlane(planeSamples) else {
-            throw ExperienceServiceError.noStablePlane
-        }
-
-        // Every view must use one desk coordinate frame so that the same piece
-        // lands at the same metric centre while the iPad moves.
-        let analysisPlane = referencePlane
-        let orientation = Self.interfaceOrientation
-        let viewport = viewportSize
-        let stages: [ScanMotionCue] = [.settle, .left, .right, .away, .toward]
-        for (stageIndex, cue) in stages.enumerated() {
-            try ensureScanIsActive(generation)
-            scanMotionCue = cue
-            scanGuidance = stageIndex == 0
-                ? "중앙 기준 시점입니다. iPad를 움직이지 말고 잠시 멈춰 주세요"
-                : cue.instruction
-
-            let pair = try await collectStablePair(
-                for: cue,
-                reference: referencePose,
-                referencePlane: analysisPlane,
-                orientation: orientation,
-                viewport: viewport,
-                generation: generation
-            )
-            analyses.append(contentsOf: pair)
-            acceptedViewCount = stageIndex + 1
-            scanProgress = min(0.92, Double(acceptedViewCount) / 5 * 0.92)
-        }
-
-        if analyses.count >= 8 {
-            acceptedViewCount = 5
-            scanMotionCue = .hold
-            scanGuidance = "5개 시점을 모두 확보했습니다. iPad를 중앙에서 멈춰 주세요"
-            return analyses
-        }
-        guard let frame = session.currentFrame else {
-            throw ExperienceServiceError.captureUnavailable
-        }
-        guard case .normal = frame.camera.trackingState else {
-            throw ExperienceServiceError.trackingNotReady
-        }
-        throw ExperienceServiceError.noStablePlane
-    }
-
-    private struct ScanReference {
-        let origin: SIMD3<Float>
-        let rightAxis: SIMD3<Float>
-        let screenUpAxis: SIMD3<Float>
-
-        init(frame: ARFrame) {
-            let transform = frame.camera.transform
-            origin = SIMD3<Float>(
-                transform.columns.3.x,
-                transform.columns.3.y,
-                transform.columns.3.z
-            )
-            var right = SIMD3<Float>(transform.columns.0.x, 0, transform.columns.0.z)
-            var up = SIMD3<Float>(transform.columns.1.x, 0, transform.columns.1.z)
-            if simd_length_squared(right) < 0.01 { right = SIMD3<Float>(1, 0, 0) }
-            if simd_length_squared(up) < 0.01 { up = SIMD3<Float>(0, 0, -1) }
-            rightAxis = simd_normalize(right)
-            screenUpAxis = simd_normalize(up)
-        }
-    }
-
-    private func collectStablePair(
-        for cue: ScanMotionCue,
-        reference: ScanReference,
-        referencePlane: DeskPlane,
-        orientation: UIInterfaceOrientation,
-        viewport: CGSize,
-        generation: Int
-    ) async throws -> [VisionSeaGlassAnalyzer.Analysis] {
-        let deadline = Date().addingTimeInterval(cue == .settle ? 12 : 18)
         var previousPose: simd_float4x4?
-        var stableSince: Date?
-        var firstStableAnalysis: VisionSeaGlassAnalyzer.Analysis?
-        var firstStableTimestamp: TimeInterval?
+        var referencePose: simd_float4x4?
         var lastFrameTimestamp = -Double.greatestFiniteMagnitude
         var lastFreshFrameAt = Date()
         var recoveryAttempts = 0
 
-        while Date() < deadline {
+        while Date() < calibrationDeadline {
             try ensureScanIsActive(generation)
             guard let frame = session.currentFrame,
                   case .normal = frame.camera.trackingState,
                   frame.sceneDepth != nil || frame.smoothedSceneDepth != nil else {
-                stableSince = nil
-                previousPose = nil
-                scanGuidance = "AR 추적을 회복하는 중입니다. iPad를 천천히 유지해 주세요"
+                scanGuidance = "카메라와 LiDAR가 준비되는 중입니다. iPad를 그대로 고정해 주세요"
+                try await Task.sleep(nanoseconds: 90_000_000)
+                continue
+            }
+
+            guard frame.timestamp > lastFrameTimestamp + 0.000_001 else {
                 if Date().timeIntervalSince(lastFreshFrameAt) > 3,
                    recoveryAttempts < 2 {
                     recoveryAttempts += 1
@@ -289,96 +188,168 @@ final class ARKitCaptureService: NSObject, ObservableObject, ExperienceCaptureSe
                     lastFrameTimestamp = -Double.greatestFiniteMagnitude
                     lastFreshFrameAt = Date()
                 }
-                try await Task.sleep(nanoseconds: 100_000_000)
+                try await Task.sleep(nanoseconds: 70_000_000)
+                continue
+            }
+            lastFrameTimestamp = frame.timestamp
+            lastFreshFrameAt = Date()
+
+            let pose = frame.camera.transform
+            let isStill = previousPose.map { Self.isPoseStill(pose, comparedWith: $0) } ?? false
+            previousPose = pose
+            guard isStill else {
+                planeSamples.removeAll(keepingCapacity: true)
+                referencePose = nil
+                scanProgress = 0
+                acceptedViewCount = 0
+                scanMotionCue = .settle
+                scanGuidance = "iPad 움직임이 감지되었습니다. 한 위치에서 약 1초간 고정해 주세요"
+                try await Task.sleep(nanoseconds: 90_000_000)
                 continue
             }
 
-            // Any timestamp increase is a new ARFrame. Requiring 25 ms wrongly
-            // treated normal 60 fps frames (16.7 ms apart) as duplicates.
+            guard let plane = await estimateDeskPlane(for: frame) else {
+                scanGuidance = "책상 깊이를 확인하는 중입니다. 같은 위치를 유지해 주세요"
+                try await Task.sleep(nanoseconds: 90_000_000)
+                continue
+            }
+            if let correction = Self.poseCorrection(frame: frame, plane: plane.transform) {
+                planeSamples.removeAll(keepingCapacity: true)
+                referencePose = nil
+                scanMotionCue = correction
+                scanGuidance = correction.instruction
+                try await Task.sleep(nanoseconds: 90_000_000)
+                continue
+            }
+
+            if let first = planeSamples.first,
+               !Self.areCompatibleDeskPlanes(plane.transform, first.transform) {
+                planeSamples.removeAll(keepingCapacity: true)
+            }
+            planeSamples.append(plane)
+            referencePose = pose
+            scanMotionCue = .hold
+            acceptedViewCount = min(2, Int(ceil(Double(planeSamples.count) / Double(calibrationSampleTarget) * 2)))
+            scanProgress = min(0.20, Double(planeSamples.count) / Double(calibrationSampleTarget) * 0.20)
+            scanGuidance = "책상 평면 보정 중 · iPad를 움직이지 마세요 (\(planeSamples.count)/\(calibrationSampleTarget))"
+            if planeSamples.count >= calibrationSampleTarget {
+                break
+            }
+            try await Task.sleep(nanoseconds: 75_000_000)
+        }
+
+        guard let referencePose,
+              let referencePlane = Self.consensusDeskPlane(planeSamples) else {
+            throw ExperienceServiceError.noStablePlane
+        }
+
+        let orientation = Self.interfaceOrientation
+        let viewport = viewportSize
+        let analysisTarget = 12
+        let minimumAnalysisCount = 8
+        let analysisDeadline = Date().addingTimeInterval(16)
+        var lastAnalyzedTimestamp = -Double.greatestFiniteMagnitude
+        var previousAnalysisPose: simd_float4x4?
+        lastFrameTimestamp = -Double.greatestFiniteMagnitude
+        lastFreshFrameAt = Date()
+        recoveryAttempts = 0
+
+        scanMotionCue = .hold
+        scanGuidance = "2단계 · 위치를 그대로 유지하세요. RGB 윤곽과 LiDAR 치수를 반복 측정합니다"
+
+        while Date() < analysisDeadline, analyses.count < analysisTarget {
+            try ensureScanIsActive(generation)
+            guard let frame = session.currentFrame,
+                  case .normal = frame.camera.trackingState,
+                  frame.sceneDepth != nil || frame.smoothedSceneDepth != nil else {
+                scanGuidance = "동기화된 RGB·LiDAR 프레임을 기다리는 중입니다. iPad를 고정해 주세요"
+                try await Task.sleep(nanoseconds: 80_000_000)
+                continue
+            }
+
             guard frame.timestamp > lastFrameTimestamp + 0.000_001 else {
                 let staleDuration = Date().timeIntervalSince(lastFreshFrameAt)
                 if staleDuration > 3, recoveryAttempts < 2 {
                     recoveryAttempts += 1
-                    scanGuidance = "카메라 연결을 자동으로 복구하고 있습니다. 중앙에서 잠시 멈춰 주세요"
+                    scanGuidance = "카메라 연결을 복구하고 있습니다. iPad를 움직이지 마세요"
                     resumeSessionWithoutReset()
                     lastFrameTimestamp = -Double.greatestFiniteMagnitude
                     lastFreshFrameAt = Date()
                 } else if staleDuration > 10 {
                     throw ExperienceServiceError.scanInterrupted
                 }
-                try await Task.sleep(nanoseconds: 80_000_000)
+                try await Task.sleep(nanoseconds: 70_000_000)
                 continue
             }
             lastFrameTimestamp = frame.timestamp
             lastFreshFrameAt = Date()
 
-            if let correction = Self.poseCorrection(frame: frame, plane: referencePlane.transform) {
-                stableSince = nil
-                previousPose = frame.camera.transform
-                scanMotionCue = correction
-                scanGuidance = correction.instruction
-                try await Task.sleep(nanoseconds: 100_000_000)
+            guard frame.timestamp >= lastAnalyzedTimestamp + 0.14 else {
+                try await Task.sleep(nanoseconds: 55_000_000)
                 continue
             }
 
             let pose = frame.camera.transform
-            let reachedTarget = Self.hasReached(cue, pose: pose, reference: reference)
-            let isStill = previousPose.map { Self.isPoseStill(pose, comparedWith: $0) } ?? false
-            previousPose = pose
-
-            guard reachedTarget else {
-                stableSince = nil
-                firstStableAnalysis = nil
-                firstStableTimestamp = nil
-                scanMotionCue = cue
-                scanGuidance = cue.instruction
-                try await Task.sleep(nanoseconds: 100_000_000)
+            let isStill = previousAnalysisPose.map {
+                Self.isPoseStill(pose, comparedWith: $0)
+            } ?? Self.isPoseNearReference(pose, reference: referencePose)
+            previousAnalysisPose = pose
+            guard isStill, Self.isPoseNearReference(pose, reference: referencePose) else {
+                scanMotionCue = .settle
+                scanGuidance = "iPad가 움직였습니다. 처음 위치에서 책상과 평행하게 고정해 주세요"
+                try await Task.sleep(nanoseconds: 90_000_000)
                 continue
             }
 
-            guard isStill else {
-                stableSince = nil
-                firstStableAnalysis = nil
-                firstStableTimestamp = nil
-                scanMotionCue = .hold
-                scanGuidance = "목표 위치에 도착했습니다. 약 0.4초 동안 멈춰 주세요"
-                try await Task.sleep(nanoseconds: 100_000_000)
+            if let correction = Self.poseCorrection(frame: frame, plane: referencePlane.transform) {
+                scanMotionCue = correction
+                scanGuidance = correction.instruction
+                try await Task.sleep(nanoseconds: 90_000_000)
                 continue
             }
 
-            if stableSince == nil {
-                stableSince = Date()
+            guard let currentPlane = await estimateDeskPlane(for: frame),
+                  Self.areCompatibleDeskPlanes(currentPlane.transform, referencePlane.transform) else {
+                scanGuidance = "책상 깊이를 다시 확인하는 중입니다. 위치와 각도를 유지해 주세요"
+                try await Task.sleep(nanoseconds: 80_000_000)
+                continue
             }
-            scanMotionCue = .hold
-            scanGuidance = "좋습니다. 같은 위치와 각도를 잠시 유지해 주세요"
 
-            let stableDuration = Date().timeIntervalSince(stableSince ?? Date())
-            if stableDuration >= 0.22, firstStableAnalysis == nil {
-                firstStableAnalysis = await analyzeAndRelease(
-                    frame: frame,
-                    plane: referencePlane,
-                    orientation: orientation,
-                    viewport: viewport
+            lastAnalyzedTimestamp = frame.timestamp
+            if let analysis = await analyzeAndRelease(
+                frame: frame,
+                plane: referencePlane,
+                orientation: orientation,
+                viewport: viewport
+            ) {
+                analyses.append(analysis)
+                acceptedViewCount = min(
+                    5,
+                    Int(ceil(Double(analyses.count) / Double(analysisTarget) * 5))
                 )
-                if firstStableAnalysis != nil {
-                    firstStableTimestamp = frame.timestamp
-                } else {
-                    stableSince = nil
-                }
+                scanProgress = 0.20 + min(
+                    0.72,
+                    Double(analyses.count) / Double(analysisTarget) * 0.72
+                )
+                scanMotionCue = .hold
+                scanGuidance = "정지 연속 측정 중 · 위치를 유지해 주세요 (\(analyses.count)/\(analysisTarget))"
+            } else {
+                scanGuidance = "윤곽을 다시 확인하고 있습니다. 손을 치우고 iPad를 고정해 주세요"
             }
-            if stableDuration >= 0.48,
-               let firstStableAnalysis,
-               let firstStableTimestamp,
-               frame.timestamp >= firstStableTimestamp + 0.12,
-               let second = await analyzeAndRelease(
-                   frame: frame,
-                   plane: referencePlane,
-                   orientation: orientation,
-                   viewport: viewport
-               ) {
-                return [firstStableAnalysis, second]
-            }
-            try await Task.sleep(nanoseconds: 100_000_000)
+            try await Task.sleep(nanoseconds: 65_000_000)
+        }
+
+        if analyses.count >= minimumAnalysisCount {
+            acceptedViewCount = 5
+            scanMotionCue = .hold
+            scanGuidance = "정지 프레임을 충분히 확보했습니다. 움직이지 말고 분석을 기다려 주세요"
+            return analyses
+        }
+        guard let frame = session.currentFrame else {
+            throw ExperienceServiceError.captureUnavailable
+        }
+        guard case .normal = frame.camera.trackingState else {
+            throw ExperienceServiceError.trackingNotReady
         }
         throw ExperienceServiceError.noStablePlane
     }
@@ -396,7 +367,9 @@ final class ARKitCaptureService: NSObject, ObservableObject, ExperienceCaptureSe
         viewport: CGSize
     ) async -> VisionSeaGlassAnalyzer.Analysis? {
         await Task.detached(priority: .userInitiated) {
-            let quality = (frame.smoothedSceneDepth ?? frame.sceneDepth)
+            // Prefer the synchronized raw depth for metric validation. Temporal
+            // smoothing is the fallback; the burst performs its own robust fusion.
+            let quality = (frame.sceneDepth ?? frame.smoothedSceneDepth)
                 .map(DepthQualityEvaluator.evaluate) ?? 0
             return try? VisionSeaGlassAnalyzer().analyze(
                 frame: frame,
@@ -410,32 +383,45 @@ final class ARKitCaptureService: NSObject, ObservableObject, ExperienceCaptureSe
         }.value
     }
 
-    private static func hasReached(
-        _ cue: ScanMotionCue,
-        pose: simd_float4x4,
-        reference: ScanReference
+    private static func isPoseNearReference(
+        _ current: simd_float4x4,
+        reference: simd_float4x4
     ) -> Bool {
-        let position = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
-        let displacement = position - reference.origin
-        let horizontal = simd_dot(displacement, reference.rightAxis)
-        let vertical = simd_dot(displacement, reference.screenUpAxis)
-        let target: Float = 0.030
-        let maximum: Float = 0.085
-        let crossTolerance: Float = 0.055
-        switch cue {
-        case .settle:
-            return abs(horizontal) <= 0.018 && abs(vertical) <= 0.018
-        case .left:
-            return horizontal <= -target && horizontal >= -maximum && abs(vertical) <= crossTolerance
-        case .right:
-            return horizontal >= target && horizontal <= maximum && abs(vertical) <= crossTolerance
-        case .away:
-            return vertical >= target && vertical <= maximum && abs(horizontal) <= crossTolerance
-        case .toward:
-            return vertical <= -target && vertical >= -maximum && abs(horizontal) <= crossTolerance
-        case .raise, .lower, .level, .hold:
-            return false
-        }
+        let currentPosition = SIMD3<Float>(current.columns.3.x, current.columns.3.y, current.columns.3.z)
+        let referencePosition = SIMD3<Float>(reference.columns.3.x, reference.columns.3.y, reference.columns.3.z)
+        let translation = simd_distance(currentPosition, referencePosition)
+        let currentForward = simd_normalize(-SIMD3<Float>(current.columns.2.x, current.columns.2.y, current.columns.2.z))
+        let referenceForward = simd_normalize(-SIMD3<Float>(reference.columns.2.x, reference.columns.2.y, reference.columns.2.z))
+        return translation <= 0.018 && simd_dot(currentForward, referenceForward) >= 0.9986
+    }
+
+    private static func areCompatibleDeskPlanes(
+        _ candidate: simd_float4x4,
+        _ reference: simd_float4x4
+    ) -> Bool {
+        let candidateOrigin = SIMD3<Float>(
+            candidate.columns.3.x,
+            candidate.columns.3.y,
+            candidate.columns.3.z
+        )
+        let referenceOrigin = SIMD3<Float>(
+            reference.columns.3.x,
+            reference.columns.3.y,
+            reference.columns.3.z
+        )
+        let candidateNormal = simd_normalize(SIMD3<Float>(
+            candidate.columns.1.x,
+            candidate.columns.1.y,
+            candidate.columns.1.z
+        ))
+        let referenceNormal = simd_normalize(SIMD3<Float>(
+            reference.columns.1.x,
+            reference.columns.1.y,
+            reference.columns.1.z
+        ))
+        let normalAgreement = abs(simd_dot(candidateNormal, referenceNormal))
+        let signedOffset = abs(simd_dot(candidateOrigin - referenceOrigin, referenceNormal))
+        return normalAgreement >= 0.9975 && signedOffset <= 0.006
     }
 
     private static func isPoseStill(
@@ -448,7 +434,7 @@ final class ARKitCaptureService: NSObject, ObservableObject, ExperienceCaptureSe
         let currentForward = simd_normalize(-SIMD3<Float>(current.columns.2.x, current.columns.2.y, current.columns.2.z))
         let previousForward = simd_normalize(-SIMD3<Float>(previous.columns.2.x, previous.columns.2.y, previous.columns.2.z))
         let directionAgreement = simd_dot(currentForward, previousForward)
-        return translation <= 0.006 && directionAgreement >= 0.9994
+        return translation <= 0.0045 && directionAgreement >= 0.9996
     }
 
     private func beginScanGeneration() -> Int {
@@ -472,21 +458,21 @@ final class ARKitCaptureService: NSObject, ObservableObject, ExperienceCaptureSe
         session.run(activeConfiguration, options: [])
     }
 
-    /// Locks all views to one robust metric desk plane. Five independent raw /
+    /// Locks the burst to one robust metric desk plane. Nine independent raw /
     /// smoothed LiDAR estimates are reduced to a median height before any glass
     /// dimensions are calculated, preventing a single reflective-depth outlier
     /// from scaling every contour incorrectly.
     private static func consensusDeskPlane(_ samples: [DeskPlane]) -> DeskPlane? {
         let heights = samples.map { $0.transform.columns.3.y }.sorted()
-        guard heights.count >= 3 else { return nil }
+        guard heights.count >= 5 else { return nil }
         let medianHeight = heights[heights.count / 2]
         let deviations = heights.map { abs($0 - medianHeight) }.sorted()
         let mad = deviations[deviations.count / 2]
-        let heightTolerance = min(0.012, max(0.0045, mad * 3.5))
+        let heightTolerance = min(0.008, max(0.003, mad * 3.0))
         let heightInliers = samples.filter {
             abs($0.transform.columns.3.y - medianHeight) <= heightTolerance
         }
-        guard heightInliers.count >= 3 else { return nil }
+        guard heightInliers.count >= 5 else { return nil }
         let stableHeights = heightInliers.map { $0.transform.columns.3.y }.sorted()
         let consensusHeight = stableHeights[stableHeights.count / 2]
         let reference = heightInliers.min {
@@ -499,7 +485,7 @@ final class ARKitCaptureService: NSObject, ObservableObject, ExperienceCaptureSe
         consensusTransform.columns.3 = consensusOrigin
         return DeskPlane(
             transform: consensusTransform,
-            source: reference.source + " · 5프레임 기준면 합의"
+            source: reference.source + " · 9프레임 기준면 합의"
         )
     }
 
@@ -634,7 +620,7 @@ final class ARKitCaptureService: NSObject, ObservableObject, ExperienceCaptureSe
         if !preserveCompletedState {
             scanProgress = 0
             acceptedViewCount = 0
-            scanGuidance = "버튼을 누른 뒤 iPad를 천천히 움직여 주세요"
+            scanGuidance = "버튼을 누른 뒤 iPad를 움직이지 말고 잠시 고정해 주세요"
             scanMotionCue = .settle
         }
     }

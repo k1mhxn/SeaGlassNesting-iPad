@@ -114,10 +114,6 @@ private struct WelcomeScreen: View {
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(SeaGlassTheme.mutedInk)
 
-                Text("시작하면 6초 동안 수학체험부 인트로가 재생된 뒤 측정 화면으로 이동합니다.")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(SeaGlassTheme.oceanDark)
-
                 Spacer(minLength: 0)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -172,7 +168,7 @@ private struct CaptureScreen: View {
             ScreenHeader(
                 eyebrow: "1 · 책상 위에서 바로 측정",
                 title: "바다유리를 책상 위에 펼쳐 주세요",
-                detail: "색이 있는 바다유리를 서로 2 cm 이상 떨어뜨리세요. 스캔을 시작하면 화면의 화살표를 따라 iPad를 네 방향으로 3~5 cm씩 움직여 주세요.",
+                detail: "색이 있는 바다유리를 서로 2 cm 이상 떨어뜨리세요. iPad를 책상과 평행하게 맞춘 뒤 움직이지 말고 3~5초간 고정해 주세요.",
                 onBack: model.startOver
             )
 
@@ -194,7 +190,7 @@ private struct CaptureScreen: View {
 
                 if model.isWorking,
                    let lidar = model.captureService as? ARKitCaptureService {
-                    MultiViewMotionGuide(
+                    StationaryCaptureGuide(
                         service: lidar,
                         reduceMotion: model.configuration.reduceMotion
                     )
@@ -233,7 +229,7 @@ private struct CaptureScreen: View {
             HStack(spacing: 16) {
                 Label("RGB AI: 색유리 윤곽", systemImage: "brain.head.profile")
                 Label("LiDAR: 평면·미터 축척", systemImage: "sensor.tag.radiowaves.forward")
-                Label("ARKit: 다중 시점 정합", systemImage: "move.3d")
+                Label("ARKit: 정지 연속 프레임 융합", systemImage: "camera.metering.multispot")
                 Spacer()
                 if model.isWorking { ProgressView().controlSize(.large) }
                 Button {
@@ -241,7 +237,7 @@ private struct CaptureScreen: View {
                 } label: {
                     let isAnalyzing = (model.captureService as? ARKitCaptureService)?.isAnalyzingScan == true
                     Label(
-                        isAnalyzing ? "윤곽·치수 분석 중…" : (model.isWorking ? "다중 시점 스캔 중…" : "다중 시점 스캔 시작"),
+                        isAnalyzing ? "윤곽·치수 분석 중…" : (model.isWorking ? "정지 연속 측정 중…" : "정지 연속 측정 시작"),
                         systemImage: isAnalyzing ? "waveform.path.ecg" : "viewfinder"
                     )
                 }
@@ -346,7 +342,7 @@ private struct ScanCornerMarks: Shape {
     }
 }
 
-private struct MultiViewMotionGuide: View {
+private struct StationaryCaptureGuide: View {
     @ObservedObject var service: ARKitCaptureService
     let reduceMotion: Bool
 
@@ -355,49 +351,40 @@ private struct MultiViewMotionGuide: View {
             GeometryReader { proxy in
                 let time = context.date.timeIntervalSinceReferenceDate
                 let pulse = reduceMotion ? 0.5 : (sin(time * 3.4) + 1) / 2
-                let vector = service.scanMotionCue.guideVector
-                let travel = CGFloat(14 + pulse * 18)
                 let center = CGPoint(x: proxy.size.width / 2, y: proxy.size.height / 2)
 
                 ZStack {
-                    Ellipse()
+                    Circle()
                         .stroke(
                             Color.white.opacity(0.46),
                             style: StrokeStyle(lineWidth: 2, dash: [8, 8])
                         )
-                        .frame(width: 250, height: 138)
+                        .frame(width: 170, height: 170)
+                        .scaleEffect(0.94 + CGFloat(pulse) * 0.08)
 
                     Image(systemName: "ipad.landscape")
                         .font(.system(size: 48, weight: .light))
                         .foregroundStyle(.white)
                         .shadow(color: SeaGlassTheme.electricBlue.opacity(0.85), radius: 10)
-                        .offset(
-                            x: vector.x * CGFloat(pulse) * 7,
-                            y: vector.y * CGFloat(pulse) * 7
-                        )
                         .position(center)
 
                     Image(systemName: service.scanMotionCue.guideSymbol)
                         .font(.system(size: 42, weight: .black))
                         .foregroundStyle(.white, SeaGlassTheme.electricBlue)
                         .scaleEffect(reduceMotion ? 1 : 0.92 + CGFloat(pulse) * 0.14)
-                        .offset(
-                            x: vector.x * travel,
-                            y: vector.y * travel
-                        )
                         .position(
-                            x: center.x + vector.x * 145,
-                            y: center.y + vector.y * 92
+                            x: center.x,
+                            y: center.y - 94
                         )
 
                     VStack(spacing: 7) {
                         Text(service.scanGuidance)
                             .font(.headline.weight(.black))
                             .multilineTextAlignment(.center)
-                        Text("바다유리는 계속 중앙에 · iPad는 책상과 거의 평행하게")
+                        Text("바다유리는 계속 중앙에 · iPad는 움직이지 않게")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.white.opacity(0.78))
-                        Text("권장 높이 30~90 cm · 기울기 약 25° 이내")
+                        Text("권장 높이 30~90 cm · 책상과 거의 평행하게")
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(.white.opacity(0.68))
                         ProgressView(value: service.scanProgress)
@@ -413,7 +400,7 @@ private struct MultiViewMotionGuide: View {
                                     )
                                     .frame(width: 7, height: 7)
                             }
-                            Text(service.isAnalyzingScan ? "촬영 완료 · 분석 중" : "확보한 시점 \(service.acceptedViewCount)/5")
+                            Text(service.isAnalyzingScan ? "촬영 완료 · 분석 중" : "안정화 묶음 \(service.acceptedViewCount)/5")
                         }
                             .font(.caption2.monospacedDigit().weight(.bold))
                             .foregroundStyle(.white.opacity(0.78))
@@ -440,24 +427,10 @@ private extension ScanMotionCue {
     var guideSymbol: String {
         switch self {
         case .settle: "scope"
-        case .left: "arrow.left.circle.fill"
-        case .right: "arrow.right.circle.fill"
-        case .away: "arrow.up.circle.fill"
-        case .toward: "arrow.down.circle.fill"
         case .raise: "arrow.up.circle.fill"
         case .lower: "arrow.down.circle.fill"
         case .level: "gyroscope"
         case .hold: "checkmark.circle.fill"
-        }
-    }
-
-    var guideVector: CGPoint {
-        switch self {
-        case .settle, .level, .hold: CGPoint(x: 0, y: 0)
-        case .left: CGPoint(x: -1, y: 0)
-        case .right: CGPoint(x: 1, y: 0)
-        case .away, .raise: CGPoint(x: 0, y: -1)
-        case .toward, .lower: CGPoint(x: 0, y: 1)
         }
     }
 }

@@ -16,7 +16,7 @@ struct VisionSeaGlassAnalyzer {
         let averageConfidence: Double
         let sensorSupportedCount: Int
         /// Millimetre coordinates in one ARKit-tracked desk frame. Unlike image
-        /// centres, these stay fixed while the visitor moves the iPad.
+        /// centres, these remain comparable across the stationary burst.
         let metricCenters: [Vec2]
         let metricPolygons: [Polygon2D]
 
@@ -41,7 +41,7 @@ struct VisionSeaGlassAnalyzer {
                 + min(0.30, Double(count) * 0.025)
         }
 
-        /// Builds physical piece tracks across all views. The dimensions use a
+        /// Builds physical piece tracks across all stationary frames. Dimensions use a
         /// robust median, while the outline comes from the observation with the
         /// smallest total boundary disagreement (the polygon medoid). This keeps
         /// real concavities without averaging a shadow into the glass.
@@ -57,8 +57,12 @@ struct VisionSeaGlassAnalyzer {
                 let medianWidth = Self.median(rawWidths)
                 let medianHeight = Self.median(rawHeights)
                 let observations = track.observations.filter {
-                    abs($0.piece.size.width - medianWidth) <= max(1.2, medianWidth * 0.07)
-                        && abs($0.piece.size.height - medianHeight) <= max(1.2, medianHeight * 0.07)
+                    // Color/refraction moves a detected boundary by a few RGB
+                    // pixels between frames. Keep the robust central cluster and
+                    // reject true outliers, rather than failing a valid physical
+                    // piece because one edge moved slightly on a glossy desk.
+                    abs($0.piece.size.width - medianWidth) <= max(1.2, medianWidth * 0.08)
+                        && abs($0.piece.size.height - medianHeight) <= max(1.2, medianHeight * 0.08)
                 }
                 guard observations.count >= required,
                       let medoid = MultiViewContourFusion.medoid(
@@ -112,7 +116,7 @@ struct VisionSeaGlassAnalyzer {
                 measuredArea: draft.measuredArea,
                 capturedAt: draft.capturedAt,
                 sourceDescription: draft.sourceDescription
-                    + " · \(analyses.count)시점 RGB 윤곽·LiDAR 공통좌표 합의"
+                    + " · \(analyses.count)프레임 RGB 윤곽·LiDAR 공통좌표 합의"
             )
         }
 
@@ -122,8 +126,9 @@ struct VisionSeaGlassAnalyzer {
         /// asking the visitor to hold the iPad still and capture again.
         func hasStableDimensions(
             using analyses: [Analysis],
+            stabilizedPieceCount: Int,
             minimumObservations: Int = 5,
-            maximumRelativeMAD: Double = 0.040
+            maximumRelativeMAD: Double = 0.050
         ) -> Bool {
             guard analyses.count >= minimumObservations else { return false }
             let required = max(
@@ -132,9 +137,9 @@ struct VisionSeaGlassAnalyzer {
             )
             let tracks = Self.makeTracks(from: analyses)
                 .filter { $0.observations.count >= required }
-            guard !tracks.isEmpty else { return false }
+            guard !tracks.isEmpty, stabilizedPieceCount > 0 else { return false }
 
-            for track in tracks {
+            let stableTrackCount = tracks.reduce(into: 0) { count, track in
                 let widths = track.observations.map { $0.piece.size.width }
                 let heights = track.observations.map { $0.piece.size.height }
                 guard widths.count >= required,
@@ -143,17 +148,28 @@ struct VisionSeaGlassAnalyzer {
                       let medoid = MultiViewContourFusion.medoid(
                           of: track.observations.map(\.polygon)
                       ) else {
-                    return false
+                    return
                 }
                 let shapeDistances = track.observations.map {
                     MultiViewContourFusion.symmetricBoundaryDistance($0.polygon, medoid)
                 }
                 let shortSide = min(Self.median(widths), Self.median(heights))
-                guard Self.median(shapeDistances) <= max(1.8, shortSide * 0.075) else {
-                    return false
+                guard Self.median(shapeDistances) <= max(2.0, shortSide * 0.08) else {
+                    return
                 }
+                count += 1
             }
-            return true
+
+            // Candidate counts fluctuate when a transparent edge disappears in
+            // one view. The lower median estimates the recurring real pieces
+            // without letting a single shadow/foreground-mask split raise the
+            // requirement. Each returned piece must still have the independent
+            // observations and metric repeatability checked above.
+            let recurringPieceCount = Self.lowerMedian(
+                analyses.map { $0.draft.pieces.count }.filter { $0 > 0 }
+            )
+            let requiredStablePieces = max(1, min(recurringPieceCount, stabilizedPieceCount))
+            return stableTrackCount >= requiredStablePieces
         }
 
         private static func makeTracks(from analyses: [Analysis]) -> [Track] {
@@ -183,7 +199,7 @@ struct VisionSeaGlassAnalyzer {
                             < tracks[$1].center.distance(to: observation.center)
                     }
                     if let nearest,
-                       tracks[nearest].center.distance(to: observation.center) <= 18.0 {
+                       tracks[nearest].center.distance(to: observation.center) <= 12.0 {
                         tracks[nearest].observations.append(observation)
                         let centers = tracks[nearest].observations.map(\.center)
                         tracks[nearest].center = centers.reduce(.zero, +) / Double(centers.count)
@@ -196,7 +212,16 @@ struct VisionSeaGlassAnalyzer {
         }
 
         private static func minimumObservationCount(for analysisCount: Int) -> Int {
-            max(5, Int(ceil(Double(analysisCount) * 0.40)))
+            // A real stationary piece must recur in a majority of synchronized
+            // frames. This removes one-frame reflections, shadows and split masks
+            // without requiring a transparent edge to appear in every frame.
+            max(5, Int(ceil(Double(analysisCount) * 0.55)))
+        }
+
+        private static func lowerMedian(_ values: [Int]) -> Int {
+            let sorted = values.sorted()
+            guard !sorted.isEmpty else { return 0 }
+            return sorted[(sorted.count - 1) / 2]
         }
 
         private static func median(_ values: [Double]) -> Double {
@@ -292,7 +317,10 @@ struct VisionSeaGlassAnalyzer {
             interfaceOrientation: interfaceOrientation,
             viewportSize: viewportSize
         )
-        let depth = frame.smoothedSceneDepth ?? frame.sceneDepth
+        // Current-frame raw depth is synchronized with the RGB contour. Use the
+        // smoothed product only when raw depth is absent; stationary burst fusion
+        // provides temporal denoising without blurring an edge across motion.
+        let depth = frame.sceneDepth ?? frame.smoothedSceneDepth
         let depthProjection = depth.flatMap {
             DepthMetricProjection(frame: frame, depth: $0, planeTransform: planeTransform)
         }
