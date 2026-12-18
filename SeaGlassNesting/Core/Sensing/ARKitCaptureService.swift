@@ -1,5 +1,6 @@
 import ARKit
 import AVFoundation
+import Combine
 import CoreImage
 import Foundation
 import ImageIO
@@ -8,11 +9,51 @@ import simd
 import SwiftUI
 import Vision
 
+enum ScanMotionCue: Hashable {
+    case settle
+    case left
+    case right
+    case away
+    case toward
+    case raise
+    case lower
+    case level
+    case hold
+
+    var instruction: String {
+        switch self {
+        case .settle:
+            "조각을 중앙에 두고 iPad를 책상과 평행하게 맞춰 주세요"
+        case .left:
+            "조각을 계속 보이게 하며 iPad를 왼쪽으로 3~5 cm 이동하세요"
+        case .right:
+            "조각을 계속 보이게 하며 iPad를 오른쪽으로 3~5 cm 이동하세요"
+        case .away:
+            "조각을 계속 보이게 하며 iPad를 화면 위쪽으로 3~5 cm 이동하세요"
+        case .toward:
+            "조각을 계속 보이게 하며 iPad를 화면 아래쪽으로 3~5 cm 이동하세요"
+        case .raise:
+            "너무 가깝습니다. iPad를 책상에서 30 cm 이상 올려 주세요"
+        case .lower:
+            "너무 멉니다. iPad를 책상에서 90 cm 이내로 내려 주세요"
+        case .level:
+            "기울기가 큽니다. iPad 화면을 책상과 거의 평행하게 맞춰 주세요"
+        case .hold:
+            "충분한 시점을 모았습니다. 중앙에서 잠시 멈춰 주세요"
+        }
+    }
+}
+
 @MainActor
-final class ARKitCaptureService: NSObject, ExperienceCaptureService {
+final class ARKitCaptureService: NSObject, ObservableObject, ExperienceCaptureService {
     let sourceName = "온디바이스 AI 인식 · LiDAR 실측"
     let isDemo = false
     let session = ARSession()
+
+    @Published private(set) var scanProgress = 0.0
+    @Published private(set) var acceptedViewCount = 0
+    @Published private(set) var scanGuidance = "버튼을 누른 뒤 iPad를 천천히 움직여 주세요"
+    @Published private(set) var scanMotionCue: ScanMotionCue = .settle
 
     var viewportSize = CGSize(width: 1_024, height: 768)
     private var hasStarted = false
@@ -62,6 +103,9 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
     func capture(configuration _: ExperienceConfiguration) async throws -> RecognitionDraft {
         try await prepare()
         let captures = try await captureReadyFrames()
+        scanProgress = 0.97
+        scanMotionCue = .hold
+        scanGuidance = "촬영을 마쳤습니다. 여러 시점의 윤곽을 합치는 중입니다"
         let orientation = Self.interfaceOrientation
         let viewport = viewportSize
         let draft = try await Task.detached(priority: .userInitiated) {
@@ -81,28 +125,22 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
                 }
             }
 
-            // There is intentionally no operator-entered target count. Choose
-            // the count that repeats across the largest stable frame group;
-            // visitors select the desired subset after recognition.
-            let groups = Dictionary(grouping: successful, by: { $0.draft.pieces.count })
-            let measurements = groups.values
-                .filter { $0.count >= 3 }
-                .max { lhs, rhs in
-                    if lhs.count != rhs.count { return lhs.count < rhs.count }
-                    let lhsScore = lhs.reduce(0) { $0 + $1.selectionScore() }
-                    let rhsScore = rhs.reduce(0) { $0 + $1.selectionScore() }
-                    return lhsScore < rhsScore
-                } ?? successful
-            guard let best = measurements.max(by: { lhs, rhs in
+            // Every view may miss a transparent edge. Piece tracks are therefore
+            // built from all successful views in the shared desk coordinate
+            // system instead of requiring every frame to report the same count.
+            guard successful.count >= 5,
+                  let best = successful.max(by: { lhs, rhs in
                 lhs.selectionScore() < rhs.selectionScore()
             }) else {
                 throw ExperienceServiceError.noContours
             }
-            guard best.hasStableDimensions(using: measurements) else {
+            guard best.hasStableDimensions(using: successful) else {
                 throw ExperienceServiceError.noStablePlane
             }
-            return best.stabilizedDraft(using: measurements)
+            return best.stabilizedDraft(using: successful)
         }.value
+        scanProgress = 1
+        scanGuidance = "여러 시점의 윤곽과 LiDAR 축척을 합쳤습니다"
         pause()
         return draft
     }
@@ -114,41 +152,84 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
         let depthQuality: Double
     }
 
-    /// Captures a short burst. An ARPlaneAnchor is useful when available, but is
-    /// not required: the fallback estimates the horizontal desk height directly
-    /// from LiDAR points in gravity-aligned world space.
+    /// Collects deliberately different views, similar to a small tabletop scan.
+    /// ARKit supplies a tracked camera pose for every RGB/depth pair; later all
+    /// silhouettes are projected into one fixed physical desk coordinate frame.
     private func captureReadyFrames() async throws -> [ReadyCapture] {
         var captures: [ReadyCapture] = []
         var lastTimestamp = -Double.greatestFiniteMagnitude
+        var firstAcceptedTimestamp: TimeInterval?
+        let targetDuration: TimeInterval = 10.0
 
-        for _ in 0..<85 {
+        scanProgress = 0
+        acceptedViewCount = 0
+        scanGuidance = "책상 기준면을 고정하는 중입니다"
+        scanMotionCue = .settle
+
+        // About 19 seconds is the hard ceiling; a normal guided pass finishes
+        // near ten seconds, while slower visitors still have time to reach all
+        // four instructed viewpoints without an arbitrary timeout failure.
+        for _ in 0..<320 {
             try Task.checkCancellation()
             if let frame = session.currentFrame,
-               case .normal = frame.camera.trackingState,
-               frame.timestamp > lastTimestamp + 0.025,
-               let deskPlane = Self.deskPlane(in: frame),
-               Self.isMeasurementPoseAcceptable(frame: frame, plane: deskPlane.transform) {
+               frame.timestamp > lastTimestamp + 0.075 {
+                guard case .normal = frame.camera.trackingState else {
+                    scanGuidance = "추적 중입니다. iPad를 천천히 움직여 책상 무늬를 비춰 주세요"
+                    scanMotionCue = .settle
+                    try await Task.sleep(nanoseconds: 60_000_000)
+                    continue
+                }
+                guard let deskPlane = Self.deskPlane(in: frame) else {
+                    scanGuidance = "책상 평면을 찾는 중입니다. 조각 주변을 작은 원으로 비춰 주세요"
+                    scanMotionCue = .settle
+                    try await Task.sleep(nanoseconds: 60_000_000)
+                    continue
+                }
+                if let correction = Self.poseCorrection(
+                    frame: frame,
+                    plane: deskPlane.transform
+                ) {
+                    scanGuidance = correction.instruction
+                    scanMotionCue = correction
+                    try await Task.sleep(nanoseconds: 60_000_000)
+                    continue
+                }
                 let depthQuality = (frame.smoothedSceneDepth ?? frame.sceneDepth)
                     .map(DepthQualityEvaluator.evaluate) ?? 0
-                captures.append(
-                    ReadyCapture(
-                        frame: frame,
-                        planeTransform: deskPlane.transform,
-                        planeSource: deskPlane.source,
-                        depthQuality: depthQuality
+                if Self.isDistinctScanView(frame, from: captures) {
+                    captures.append(
+                        ReadyCapture(
+                            frame: frame,
+                            planeTransform: deskPlane.transform,
+                            planeSource: deskPlane.source,
+                            depthQuality: depthQuality
+                        )
                     )
-                )
-                lastTimestamp = frame.timestamp
-                // Eleven synchronized observations let us choose a stable subset
-                // and reflective-depth outliers before reporting millimeters.
-                if captures.count == 11 { break }
+                    firstAcceptedTimestamp = firstAcceptedTimestamp ?? frame.timestamp
+                    lastTimestamp = frame.timestamp
+                    acceptedViewCount = Self.scanCoverageCount(captures)
+                    scanMotionCue = Self.nextMotionCue(for: captures)
+                    let elapsed = frame.timestamp - (firstAcceptedTimestamp ?? frame.timestamp)
+                    let timeProgress = min(1, elapsed / targetDuration)
+                    let coverageProgress = min(1, Double(acceptedViewCount) / 5)
+                    scanProgress = min(0.96, timeProgress * 0.68 + coverageProgress * 0.32)
+                    scanGuidance = scanMotionCue.instruction
+
+                    if elapsed >= targetDuration,
+                       captures.count >= 10,
+                       acceptedViewCount >= 5 {
+                        break
+                    }
+                    if captures.count == 28 { break }
+                }
             }
-            try await Task.sleep(nanoseconds: 70_000_000)
+            try await Task.sleep(nanoseconds: 60_000_000)
         }
 
-        if captures.count >= 3,
+        if captures.count >= 10,
            let stable = Self.stabilizedPlaneCaptures(captures),
-           stable.count >= 3 {
+           stable.count >= 8,
+           Self.scanCoverageCount(stable) >= 5 {
             return stable
         }
         guard let frame = session.currentFrame else {
@@ -160,52 +241,35 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
         throw ExperienceServiceError.noStablePlane
     }
 
-    /// Uses one consensus desk height for the entire synchronized burst. The
-    /// world-space X/Z origin may move with the camera, but the metric scale is
-    /// governed by this height; fixing it removes frame-to-frame size pumping.
+    /// Uses one origin, orientation and consensus height for every view. Keeping
+    /// only the Y value while allowing X/Z to follow the camera made identical
+    /// glass land at a different 2-D coordinate in every frame, so screen-space
+    /// matching could silently join the wrong pieces.
     private static func stabilizedPlaneCaptures(_ captures: [ReadyCapture]) -> [ReadyCapture]? {
         let heights = captures.map { $0.planeTransform.columns.3.y }.sorted()
         guard !heights.isEmpty else { return nil }
         let medianHeight = heights[heights.count / 2]
+        let deviations = heights.map { abs($0 - medianHeight) }.sorted()
+        let mad = deviations[deviations.count / 2]
+        let heightTolerance = min(0.012, max(0.0045, mad * 3.5))
         let heightInliers = captures.filter {
-            abs($0.planeTransform.columns.3.y - medianHeight) <= 0.006
+            abs($0.planeTransform.columns.3.y - medianHeight) <= heightTolerance
         }
-        guard heightInliers.count >= 3 else { return nil }
-        let referenceCamera = heightInliers[heightInliers.count / 2].frame.camera.transform
-        let referencePosition = SIMD3<Float>(
-            referenceCamera.columns.3.x,
-            referenceCamera.columns.3.y,
-            referenceCamera.columns.3.z
-        )
-        let referenceForward = simd_normalize(-SIMD3<Float>(
-            referenceCamera.columns.2.x,
-            referenceCamera.columns.2.y,
-            referenceCamera.columns.2.z
-        ))
-        // A finger tap inevitably moves an iPad a little. Keep the observations
-        // that agree with the median pose instead of rejecting the whole burst
-        // because one frame crossed an unrealistically tight threshold.
-        let poseInliers = heightInliers.filter { capture in
-            let camera = capture.frame.camera.transform
-            let position = SIMD3<Float>(
-                camera.columns.3.x,
-                camera.columns.3.y,
-                camera.columns.3.z
-            )
-            let forward = simd_normalize(-SIMD3<Float>(
-                camera.columns.2.x,
-                camera.columns.2.y,
-                camera.columns.2.z
-            ))
-            return simd_distance(position, referencePosition) <= 0.035
-                && simd_dot(forward, referenceForward) >= 0.990
-        }
-        guard poseInliers.count >= 3 else { return nil }
-        let stableHeights = poseInliers.map { $0.planeTransform.columns.3.y }.sorted()
+        guard heightInliers.count >= 8 else { return nil }
+        let stableHeights = heightInliers.map { $0.planeTransform.columns.3.y }.sorted()
         let consensusHeight = stableHeights[stableHeights.count / 2]
-        return poseInliers.map { capture in
-            var transform = capture.planeTransform
-            var origin = transform.columns.3
+        let reference = heightInliers.min {
+            abs($0.planeTransform.columns.3.y - consensusHeight)
+                < abs($1.planeTransform.columns.3.y - consensusHeight)
+        }!
+        var consensusTransform = reference.planeTransform
+        var consensusOrigin = consensusTransform.columns.3
+        consensusOrigin.y = consensusHeight
+        consensusTransform.columns.3 = consensusOrigin
+
+        return heightInliers.map { capture in
+            var transform = consensusTransform
+            var origin = consensusOrigin
             origin.y = consensusHeight
             transform.columns.3 = origin
             return ReadyCapture(
@@ -215,6 +279,91 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
                 depthQuality: capture.depthQuality
             )
         }
+    }
+
+    private static func isDistinctScanView(
+        _ frame: ARFrame,
+        from captures: [ReadyCapture]
+    ) -> Bool {
+        guard let last = captures.last else { return true }
+        let currentTransform = frame.camera.transform
+        let lastTransform = last.frame.camera.transform
+        let currentPosition = SIMD3<Float>(
+            currentTransform.columns.3.x,
+            currentTransform.columns.3.y,
+            currentTransform.columns.3.z
+        )
+        let lastPosition = SIMD3<Float>(
+            lastTransform.columns.3.x,
+            lastTransform.columns.3.y,
+            lastTransform.columns.3.z
+        )
+        let currentForward = simd_normalize(-SIMD3<Float>(
+            currentTransform.columns.2.x,
+            currentTransform.columns.2.y,
+            currentTransform.columns.2.z
+        ))
+        let lastForward = simd_normalize(-SIMD3<Float>(
+            lastTransform.columns.2.x,
+            lastTransform.columns.2.y,
+            lastTransform.columns.2.z
+        ))
+        let translation = simd_distance(currentPosition, lastPosition)
+        let directionChange = simd_dot(currentForward, lastForward)
+        return translation >= 0.018 || directionChange <= 0.9986
+    }
+
+    /// Counts deliberate screen-relative left/right/away/toward viewpoints. A
+    /// small hand tremor must not be mistaken for multi-view evidence.
+    private static func scanCoverageCount(_ captures: [ReadyCapture]) -> Int {
+        guard let first = captures.first else { return 0 }
+        let achieved = achievedDirections(captures, relativeTo: first)
+        return 1 + achieved.count
+    }
+
+    private static func nextMotionCue(for captures: [ReadyCapture]) -> ScanMotionCue {
+        guard let first = captures.first else { return .settle }
+        let achieved = achievedDirections(captures, relativeTo: first)
+        for cue in [ScanMotionCue.left, .right, .away, .toward] where !achieved.contains(cue) {
+            return cue
+        }
+        return .hold
+    }
+
+    private static func achievedDirections(
+        _ captures: [ReadyCapture],
+        relativeTo first: ReadyCapture
+    ) -> Set<ScanMotionCue> {
+        let reference = first.frame.camera.transform
+        let origin = SIMD3<Float>(
+            reference.columns.3.x,
+            reference.columns.3.y,
+            reference.columns.3.z
+        )
+        var rightAxis = SIMD3<Float>(reference.columns.0.x, 0, reference.columns.0.z)
+        var screenUpAxis = SIMD3<Float>(reference.columns.1.x, 0, reference.columns.1.z)
+        if simd_length_squared(rightAxis) < 0.01 { rightAxis = SIMD3<Float>(1, 0, 0) }
+        if simd_length_squared(screenUpAxis) < 0.01 { screenUpAxis = SIMD3<Float>(0, 0, -1) }
+        rightAxis = simd_normalize(rightAxis)
+        screenUpAxis = simd_normalize(screenUpAxis)
+
+        var achieved = Set<ScanMotionCue>()
+        for capture in captures {
+            let transform = capture.frame.camera.transform
+            let position = SIMD3<Float>(
+                transform.columns.3.x,
+                transform.columns.3.y,
+                transform.columns.3.z
+            )
+            let displacement = position - origin
+            let horizontal = simd_dot(displacement, rightAxis)
+            let vertical = simd_dot(displacement, screenUpAxis)
+            if horizontal <= -0.030 { achieved.insert(.left) }
+            if horizontal >= 0.030 { achieved.insert(.right) }
+            if vertical >= 0.030 { achieved.insert(.away) }
+            if vertical <= -0.030 { achieved.insert(.toward) }
+        }
+        return achieved
     }
 
     private struct DeskPlane {
@@ -274,13 +423,14 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
         return DeskPlane(transform: transform, source: source)
     }
 
-    /// Bad geometry should be rejected rather than returned as a confident but
-    /// wrong dimension. A near-overhead 35-70 cm pose is the repeatable region
-    /// for iPad Pro scene depth and keeps transparent-edge parallax small.
-    private static func isMeasurementPoseAcceptable(
+    /// The device may tilt moderately during the scan, but every piece must stay
+    /// visible and the ray must still meet the desk at a useful angle.
+    /// Returns a concrete correction instead of leaving visitors to guess which
+    /// angle or height prevented a keyframe from being accepted.
+    private static func poseCorrection(
         frame: ARFrame,
         plane: simd_float4x4
-    ) -> Bool {
+    ) -> ScanMotionCue? {
         let camera = frame.camera.transform
         let cameraHeight = camera.columns.3.y - plane.columns.3.y
         let forward = simd_normalize(-SIMD3<Float>(
@@ -289,9 +439,16 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
             camera.columns.2.z
         ))
         let downwardAlignment = simd_dot(forward, SIMD3<Float>(0, -1, 0))
-        return cameraHeight >= 0.30
-            && cameraHeight <= 0.90
-            && downwardAlignment >= 0.94
+        if cameraHeight < 0.30 {
+            return .raise
+        }
+        if cameraHeight > 0.90 {
+            return .lower
+        }
+        if downwardAlignment < 0.91 {
+            return .level
+        }
+        return nil
     }
 
     private static func bestDeskPlane(in frame: ARFrame) -> ARPlaneAnchor? {
@@ -340,6 +497,12 @@ final class ARKitCaptureService: NSObject, ExperienceCaptureService {
     func pause() {
         session.pause()
         hasStarted = false
+        if scanProgress < 1 {
+            scanProgress = 0
+            acceptedViewCount = 0
+            scanGuidance = "버튼을 누른 뒤 iPad를 천천히 움직여 주세요"
+            scanMotionCue = .settle
+        }
     }
 
     private func requestCameraPermission() async -> Bool {

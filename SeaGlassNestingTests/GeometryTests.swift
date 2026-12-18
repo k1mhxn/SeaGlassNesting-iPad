@@ -71,4 +71,54 @@ final class GeometryTests: XCTestCase {
         ])
         XCTAssertThrowsError(try bowTie.validated())
     }
+
+    func testMultiViewContourFusionChoosesRepeatableMetricOutline() throws {
+        let reference = rectangle(width: 42, height: 27)
+        let shifted = reference.translated(by: Vec2(x: 0.6, y: -0.4))
+        let slightlyNoisy = Polygon2D(vertices: [
+            Vec2(x: -0.3, y: 0.2),
+            Vec2(x: 42.4, y: -0.1),
+            Vec2(x: 42.1, y: 27.3),
+            Vec2(x: 0.1, y: 26.8)
+        ])
+        // Simulates a long shadow/reflection mistakenly attached in one view.
+        let shadowOutlier = rectangle(width: 67, height: 31)
+
+        let medoid = try XCTUnwrap(
+            MultiViewContourFusion.medoid(
+                of: [reference, shifted, slightlyNoisy, shadowOutlier]
+            )
+        )
+        let repeatableDistance = MultiViewContourFusion.symmetricBoundaryDistance(
+            medoid,
+            reference
+        )
+        let outlierDistance = MultiViewContourFusion.symmetricBoundaryDistance(
+            medoid,
+            shadowOutlier
+        )
+
+        XCTAssertLessThan(repeatableDistance, 1.5)
+        XCTAssertGreaterThan(outlierDistance, 10)
+    }
+
+    func testMultiViewContourDistanceUsesPhysicalMillimetres() {
+        let outline = rectangle(width: 35, height: 22)
+        let displaced = outline.translated(by: Vec2(x: 3, y: 0))
+
+        XCTAssertEqual(
+            MultiViewContourFusion.symmetricBoundaryDistance(outline, displaced),
+            3,
+            accuracy: 1e-8
+        )
+    }
+
+    private func rectangle(width: Double, height: Double) -> Polygon2D {
+        Polygon2D(vertices: [
+            Vec2(x: 0, y: 0),
+            Vec2(x: width, y: 0),
+            Vec2(x: width, y: height),
+            Vec2(x: 0, y: height)
+        ])
+    }
 }

@@ -15,7 +15,22 @@ struct VisionSeaGlassAnalyzer {
         let draft: RecognitionDraft
         let averageConfidence: Double
         let sensorSupportedCount: Int
-        let imageCenters: [Vec2]
+        /// Millimetre coordinates in one ARKit-tracked desk frame. Unlike image
+        /// centres, these stay fixed while the visitor moves the iPad.
+        let metricCenters: [Vec2]
+        let metricPolygons: [Polygon2D]
+
+        private struct Observation {
+            let analysisIndex: Int
+            let piece: RecognizedSeaGlass
+            let polygon: Polygon2D
+            let center: Vec2
+        }
+
+        private struct Track {
+            var observations: [Observation]
+            var center: Vec2
+        }
 
         func selectionScore() -> Double {
             let count = draft.pieces.count
@@ -26,50 +41,78 @@ struct VisionSeaGlassAnalyzer {
                 + min(0.30, Double(count) * 0.025)
         }
 
-        /// Keeps the sharpest frame's outline and replaces only its physical
-        /// dimensions with the median of spatially matched burst detections.
-        /// This removes single-frame depth/plane jitter without averaging two
-        /// neighboring pieces into one silhouette.
+        /// Builds physical piece tracks across all views. The dimensions use a
+        /// robust median, while the outline comes from the observation with the
+        /// smallest total boundary disagreement (the polygon medoid). This keeps
+        /// real concavities without averaging a shadow into the glass.
         func stabilizedDraft(using analyses: [Analysis]) -> RecognitionDraft {
-            var pieces = draft.pieces
-            for index in pieces.indices where index < imageCenters.count {
-                let referenceCenter = imageCenters[index]
-                var widths: [Double] = []
-                var heights: [Double] = []
-                for analysis in analyses where analysis.draft.pieces.count == draft.pieces.count {
-                    guard let match = analysis.imageCenters.enumerated().min(by: {
-                        $0.element.distance(to: referenceCenter)
-                            < $1.element.distance(to: referenceCenter)
-                    }), match.element.distance(to: referenceCenter) <= 0.08,
-                    match.offset < analysis.draft.pieces.count else { continue }
-                    widths.append(analysis.draft.pieces[match.offset].size.width)
-                    heights.append(analysis.draft.pieces[match.offset].size.height)
+            let required = Self.minimumObservationCount(for: analyses.count)
+            let tracks = Self.makeTracks(from: analyses)
+                .filter { $0.observations.count >= required }
+            var pieces: [RecognizedSeaGlass] = []
+
+            for track in tracks {
+                let rawWidths = track.observations.map { $0.piece.size.width }
+                let rawHeights = track.observations.map { $0.piece.size.height }
+                let medianWidth = Self.median(rawWidths)
+                let medianHeight = Self.median(rawHeights)
+                let observations = track.observations.filter {
+                    abs($0.piece.size.width - medianWidth) <= max(1.2, medianWidth * 0.07)
+                        && abs($0.piece.size.height - medianHeight) <= max(1.2, medianHeight * 0.07)
                 }
-                if widths.isEmpty {
-                    widths = [pieces[index].size.width]
-                    heights = [pieces[index].size.height]
+                guard observations.count >= required,
+                      let medoid = MultiViewContourFusion.medoid(
+                          of: observations.map(\.polygon)
+                      ),
+                      let footprint = OrientedMetricFootprint(polygon: medoid) else {
+                    continue
                 }
-                pieces[index].size = MillimeterSize(
-                    width: Self.median(widths),
-                    height: Self.median(heights)
+
+                let widths = observations.map { $0.piece.size.width }
+                let heights = observations.map { $0.piece.size.height }
+                let observationRatio = min(
+                    1,
+                    Double(observations.count) / Double(max(1, analyses.count))
                 )
-                let observationRatio = min(1, Double(widths.count) / Double(max(1, analyses.count)))
                 let dispersion = max(Self.relativeMAD(widths), Self.relativeMAD(heights))
-                let repeatability = max(0, 1 - min(1, dispersion / 0.055))
-                // This is a measured repeatability score, not a made-up AI
-                // probability: a contour must recur at the same position and
-                // physical size across the synchronized burst to reach 90%+.
-                let stabilizedConfidence = 0.78 + observationRatio * 0.12 + repeatability * 0.10
-                pieces[index].confidence = min(
+                let repeatability = max(0, 1 - min(1, dispersion / 0.04))
+                let shapeDistances = observations.map {
+                    MultiViewContourFusion.symmetricBoundaryDistance($0.polygon, medoid)
+                }
+                let shapeAgreement = max(0, 1 - min(1, Self.median(shapeDistances) / 2.5))
+                let sourcePiece = observations.max {
+                    $0.piece.confidence < $1.piece.confidence
+                }!.piece
+                let stabilizedConfidence = min(
                     0.995,
-                    max(pieces[index].confidence, stabilizedConfidence)
+                    0.70 + observationRatio * 0.15 + repeatability * 0.10 + shapeAgreement * 0.045
                 )
+                pieces.append(
+                    RecognizedSeaGlass(
+                        label: "바다유리",
+                        size: MillimeterSize(
+                            width: Self.median(widths),
+                            height: Self.median(heights)
+                        ),
+                        outline: footprint.outline,
+                        confidence: max(sourcePiece.confidence, stabilizedConfidence),
+                        color: sourcePiece.color
+                    )
+                )
+            }
+
+            pieces.sort {
+                $0.size.width * $0.size.height > $1.size.width * $1.size.height
+            }
+            for index in pieces.indices {
+                pieces[index].label = "바다유리 \(index + 1)"
             }
             return RecognitionDraft(
                 pieces: pieces,
                 measuredArea: draft.measuredArea,
                 capturedAt: draft.capturedAt,
-                sourceDescription: draft.sourceDescription + " · \(analyses.count)프레임 중앙값 안정화"
+                sourceDescription: draft.sourceDescription
+                    + " · \(analyses.count)시점 RGB 윤곽·LiDAR 공통좌표 합의"
             )
         }
 
@@ -79,30 +122,81 @@ struct VisionSeaGlassAnalyzer {
         /// asking the visitor to hold the iPad still and capture again.
         func hasStableDimensions(
             using analyses: [Analysis],
-            minimumObservations: Int = 3,
-            maximumRelativeMAD: Double = 0.055
+            minimumObservations: Int = 5,
+            maximumRelativeMAD: Double = 0.040
         ) -> Bool {
             guard analyses.count >= minimumObservations else { return false }
-            for index in draft.pieces.indices where index < imageCenters.count {
-                let referenceCenter = imageCenters[index]
-                var widths: [Double] = []
-                var heights: [Double] = []
-                for analysis in analyses where analysis.draft.pieces.count == draft.pieces.count {
-                    guard let match = analysis.imageCenters.enumerated().min(by: {
-                        $0.element.distance(to: referenceCenter)
-                            < $1.element.distance(to: referenceCenter)
-                    }), match.element.distance(to: referenceCenter) <= 0.08,
-                    match.offset < analysis.draft.pieces.count else { continue }
-                    widths.append(analysis.draft.pieces[match.offset].size.width)
-                    heights.append(analysis.draft.pieces[match.offset].size.height)
-                }
-                guard widths.count >= minimumObservations,
+            let required = max(
+                minimumObservations,
+                Self.minimumObservationCount(for: analyses.count)
+            )
+            let tracks = Self.makeTracks(from: analyses)
+                .filter { $0.observations.count >= required }
+            guard !tracks.isEmpty else { return false }
+
+            for track in tracks {
+                let widths = track.observations.map { $0.piece.size.width }
+                let heights = track.observations.map { $0.piece.size.height }
+                guard widths.count >= required,
                       Self.relativeMAD(widths) <= maximumRelativeMAD,
-                      Self.relativeMAD(heights) <= maximumRelativeMAD else {
+                      Self.relativeMAD(heights) <= maximumRelativeMAD,
+                      let medoid = MultiViewContourFusion.medoid(
+                          of: track.observations.map(\.polygon)
+                      ) else {
+                    return false
+                }
+                let shapeDistances = track.observations.map {
+                    MultiViewContourFusion.symmetricBoundaryDistance($0.polygon, medoid)
+                }
+                let shortSide = min(Self.median(widths), Self.median(heights))
+                guard Self.median(shapeDistances) <= max(1.8, shortSide * 0.075) else {
                     return false
                 }
             }
             return true
+        }
+
+        private static func makeTracks(from analyses: [Analysis]) -> [Track] {
+            let ordered = analyses.enumerated().sorted {
+                $0.element.selectionScore() > $1.element.selectionScore()
+            }
+            var tracks: [Track] = []
+            for (analysisIndex, analysis) in ordered {
+                let count = min(
+                    analysis.draft.pieces.count,
+                    min(analysis.metricCenters.count, analysis.metricPolygons.count)
+                )
+                for index in 0..<count {
+                    let observation = Observation(
+                        analysisIndex: analysisIndex,
+                        piece: analysis.draft.pieces[index],
+                        polygon: analysis.metricPolygons[index],
+                        center: analysis.metricCenters[index]
+                    )
+                    let eligible = tracks.indices.filter { trackIndex in
+                        !tracks[trackIndex].observations.contains {
+                            $0.analysisIndex == analysisIndex
+                        }
+                    }
+                    let nearest = eligible.min {
+                        tracks[$0].center.distance(to: observation.center)
+                            < tracks[$1].center.distance(to: observation.center)
+                    }
+                    if let nearest,
+                       tracks[nearest].center.distance(to: observation.center) <= 18.0 {
+                        tracks[nearest].observations.append(observation)
+                        let centers = tracks[nearest].observations.map(\.center)
+                        tracks[nearest].center = centers.reduce(.zero, +) / Double(centers.count)
+                    } else {
+                        tracks.append(Track(observations: [observation], center: observation.center))
+                    }
+                }
+            }
+            return tracks
+        }
+
+        private static func minimumObservationCount(for analysisCount: Int) -> Int {
+            max(5, Int(ceil(Double(analysisCount) * 0.40)))
         }
 
         private static func median(_ values: [Double]) -> Double {
@@ -276,7 +370,8 @@ struct VisionSeaGlassAnalyzer {
             piece: RecognizedSeaGlass,
             confidence: Double,
             area: Double,
-            imageCenter: Vec2
+            metricCenter: Vec2,
+            metricPolygon: Polygon2D
         )] = []
         for (index, candidate) in selected.enumerated() {
             // A screen-aligned bounding box inflates every rotated piece (a
@@ -301,7 +396,8 @@ struct VisionSeaGlassAnalyzer {
                     ),
                     confidence,
                     footprint.area,
-                    candidate.imageBounds.center
+                    candidate.polygon.centroid,
+                    candidate.polygon
                 )
             )
         }
@@ -315,7 +411,8 @@ struct VisionSeaGlassAnalyzer {
             piecesWithConfidence[index].piece.label = "바다유리 \(index + 1)"
         }
         let pieces = piecesWithConfidence.map { $0.piece }
-        let imageCenters = piecesWithConfidence.map { $0.imageCenter }
+        let metricCenters = piecesWithConfidence.map { $0.metricCenter }
+        let metricPolygons = piecesWithConfidence.map { $0.metricPolygon }
         let averageConfidence = piecesWithConfidence.map { $0.confidence }.reduce(0, +)
             / Double(max(1, piecesWithConfidence.count))
         let aiCount = selected.filter { $0.sources.contains(.aiForeground) }.count
@@ -330,7 +427,8 @@ struct VisionSeaGlassAnalyzer {
             ),
             averageConfidence: averageConfidence,
             sensorSupportedCount: sensorSupportedCount,
-            imageCenters: imageCenters
+            metricCenters: metricCenters,
+            metricPolygons: metricPolygons
         )
     }
 
@@ -539,6 +637,64 @@ struct VisionSeaGlassAnalyzer {
                 - max(lhs.imageBounds.min.y, rhs.imageBounds.min.y)
         )
         return width * height / max(1e-9, min(lhs.imageBounds.area, rhs.imageBounds.area))
+    }
+}
+
+/// Compares contours after every RGB observation has been projected into the
+/// same ARKit-tracked desk coordinate system. A medoid is deliberately used
+/// instead of averaging vertices: different views rarely have the same vertex
+/// count, and a numerical average can erase a real concavity or blend a shadow
+/// into the glass edge.
+enum MultiViewContourFusion {
+    static func medoid(of polygons: [Polygon2D]) -> Polygon2D? {
+        guard !polygons.isEmpty else { return nil }
+        guard polygons.count > 1 else { return polygons[0] }
+
+        let bestIndex = polygons.indices.min { lhs, rhs in
+            totalBoundaryDistance(from: polygons[lhs], in: polygons)
+                < totalBoundaryDistance(from: polygons[rhs], in: polygons)
+        }
+        return bestIndex.map { polygons[$0] }
+    }
+
+    /// A robust symmetric contour distance in millimetres. The 80th percentile
+    /// catches a missing corner while ignoring a handful of Vision vertices
+    /// disturbed by glare at one edge.
+    static func symmetricBoundaryDistance(
+        _ lhs: Polygon2D,
+        _ rhs: Polygon2D
+    ) -> Double {
+        max(
+            directedBoundaryDistance(from: lhs, to: rhs),
+            directedBoundaryDistance(from: rhs, to: lhs)
+        )
+    }
+
+    private static func totalBoundaryDistance(
+        from polygon: Polygon2D,
+        in polygons: [Polygon2D]
+    ) -> Double {
+        polygons.reduce(0) { partial, candidate in
+            partial + symmetricBoundaryDistance(polygon, candidate)
+        }
+    }
+
+    private static func directedBoundaryDistance(
+        from source: Polygon2D,
+        to target: Polygon2D
+    ) -> Double {
+        guard !source.vertices.isEmpty, !target.edges.isEmpty else {
+            return .infinity
+        }
+        let distances = source.vertices.map { point in
+            target.edges.map { edge in
+                PolygonGeometry.distance(from: point, to: edge)
+            }.min() ?? .infinity
+        }.sorted()
+        let percentileIndex = Int(
+            floor(Double(max(0, distances.count - 1)) * 0.80)
+        )
+        return distances[percentileIndex]
     }
 }
 

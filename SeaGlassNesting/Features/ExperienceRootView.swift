@@ -172,7 +172,7 @@ private struct CaptureScreen: View {
             ScreenHeader(
                 eyebrow: "1 · 책상 위에서 바로 측정",
                 title: "바다유리를 책상 위에 펼쳐 주세요",
-                detail: "사용할 수 있는 색이 있는 바다유리를 서로 2 cm 이상 떨어뜨리세요. 먼저 iPad를 천천히 움직여 책상을 2~3초 스캔하고, 30~90 cm 위에서 평행하게 멈춘 뒤 촬영해 주세요.",
+                detail: "색이 있는 바다유리를 서로 2 cm 이상 떨어뜨리세요. 스캔을 시작하면 화면의 화살표를 따라 iPad를 네 방향으로 3~5 cm씩 움직여 주세요.",
                 onBack: model.startOver
             )
 
@@ -192,9 +192,15 @@ private struct CaptureScreen: View {
                 )
                 .padding(50)
 
-                if model.isWorking {
-                    SensorFusionToast(reduceMotion: model.configuration.reduceMotion)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                if model.isWorking,
+                   let lidar = model.captureService as? ARKitCaptureService {
+                    MultiViewMotionGuide(
+                        service: lidar,
+                        reduceMotion: model.configuration.reduceMotion
+                    )
+                    .padding(.horizontal, 90)
+                    .padding(.vertical, 72)
+                    .transition(.scale(scale: 0.94).combined(with: .opacity))
                 }
 
                 VStack {
@@ -225,14 +231,15 @@ private struct CaptureScreen: View {
             )
 
             HStack(spacing: 16) {
-                Label("AI: 투명·반투명·불투명 색유리 분리", systemImage: "brain.head.profile")
-                Label("LiDAR: 책상 평면·실제 크기", systemImage: "sensor.tag.radiowaves.forward")
+                Label("RGB AI: 색유리 윤곽", systemImage: "brain.head.profile")
+                Label("LiDAR: 평면·미터 축척", systemImage: "sensor.tag.radiowaves.forward")
+                Label("ARKit: 다중 시점 정합", systemImage: "move.3d")
                 Spacer()
                 if model.isWorking { ProgressView().controlSize(.large) }
                 Button {
                     Task { await model.capture() }
                 } label: {
-                    Label(model.isWorking ? "측정 중…" : "촬영하고 측정", systemImage: "camera.fill")
+                    Label(model.isWorking ? "다중 시점 스캔 중…" : "다중 시점 스캔 시작", systemImage: "viewfinder")
                 }
                 .buttonStyle(PrimaryActionButtonStyle())
                 .disabled(model.isWorking)
@@ -335,42 +342,119 @@ private struct ScanCornerMarks: Shape {
     }
 }
 
-private struct SensorFusionToast: View {
+private struct MultiViewMotionGuide: View {
+    @ObservedObject var service: ARKitCaptureService
     let reduceMotion: Bool
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 16.0, paused: reduceMotion)) { context in
-            let time = context.date.timeIntervalSinceReferenceDate
-            HStack(spacing: 12) {
-                HStack(spacing: 4) {
-                    ForEach(0..<3, id: \.self) { index in
-                        let wave = reduceMotion ? 0.5 : (sin(time * 4.2 - Double(index) * 0.8) + 1) / 2
-                        Circle()
-                            .fill(index == 0 ? SeaGlassTheme.electricBlue : Color.white)
-                            .frame(width: 7, height: 7)
-                            .scaleEffect(0.72 + CGFloat(wave) * 0.38)
-                            .opacity(0.55 + wave * 0.45)
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
+            GeometryReader { proxy in
+                let time = context.date.timeIntervalSinceReferenceDate
+                let pulse = reduceMotion ? 0.5 : (sin(time * 3.4) + 1) / 2
+                let vector = service.scanMotionCue.guideVector
+                let travel = CGFloat(14 + pulse * 18)
+                let center = CGPoint(x: proxy.size.width / 2, y: proxy.size.height / 2)
+
+                ZStack {
+                    Ellipse()
+                        .stroke(
+                            Color.white.opacity(0.46),
+                            style: StrokeStyle(lineWidth: 2, dash: [8, 8])
+                        )
+                        .frame(width: 250, height: 138)
+
+                    Image(systemName: "ipad.landscape")
+                        .font(.system(size: 48, weight: .light))
+                        .foregroundStyle(.white)
+                        .shadow(color: SeaGlassTheme.electricBlue.opacity(0.85), radius: 10)
+                        .offset(
+                            x: vector.x * CGFloat(pulse) * 7,
+                            y: vector.y * CGFloat(pulse) * 7
+                        )
+                        .position(center)
+
+                    Image(systemName: service.scanMotionCue.guideSymbol)
+                        .font(.system(size: 42, weight: .black))
+                        .foregroundStyle(.white, SeaGlassTheme.electricBlue)
+                        .scaleEffect(reduceMotion ? 1 : 0.92 + CGFloat(pulse) * 0.14)
+                        .offset(
+                            x: vector.x * travel,
+                            y: vector.y * travel
+                        )
+                        .position(
+                            x: center.x + vector.x * 145,
+                            y: center.y + vector.y * 92
+                        )
+
+                    VStack(spacing: 7) {
+                        Text(service.scanGuidance)
+                            .font(.headline.weight(.black))
+                            .multilineTextAlignment(.center)
+                        Text("바다유리는 계속 중앙에 · iPad는 책상과 거의 평행하게")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.78))
+                        Text("권장 높이 30~90 cm · 기울기 약 25° 이내")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.68))
+                        ProgressView(value: service.scanProgress)
+                            .tint(.white)
+                            .frame(width: 250)
+                        HStack(spacing: 6) {
+                            ForEach(0..<5, id: \.self) { index in
+                                Circle()
+                                    .fill(
+                                        index < service.acceptedViewCount
+                                            ? SeaGlassTheme.electricBlue
+                                            : Color.white.opacity(0.25)
+                                    )
+                                    .frame(width: 7, height: 7)
+                            }
+                            Text("확보한 시점 \(service.acceptedViewCount)/5")
+                        }
+                            .font(.caption2.monospacedDigit().weight(.bold))
+                            .foregroundStyle(.white.opacity(0.78))
                     }
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("센서 융합 측정 중")
-                        .font(.subheadline.weight(.bold))
-                    Text("여러 동기 프레임의 RGB 윤곽과 LiDAR 축척을 중앙값으로 안정화합니다")
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.76))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 14)
+                    .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .stroke(.white.opacity(0.16), lineWidth: 1)
+                    }
+                    .position(x: center.x, y: proxy.size.height - 72)
                 }
             }
-            .foregroundStyle(.white)
-            .padding(.horizontal, 18)
-            .padding(.vertical, 12)
-            .background(.black.opacity(0.72), in: Capsule())
-            .overlay {
-                Capsule().stroke(.white.opacity(0.14), lineWidth: 1)
-            }
-            .shadow(color: .black.opacity(0.24), radius: 18, y: 8)
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("센서 융합 측정 중")
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(service.scanGuidance)
+    }
+}
+
+private extension ScanMotionCue {
+    var guideSymbol: String {
+        switch self {
+        case .settle: "scope"
+        case .left: "arrow.left.circle.fill"
+        case .right: "arrow.right.circle.fill"
+        case .away: "arrow.up.circle.fill"
+        case .toward: "arrow.down.circle.fill"
+        case .raise: "arrow.up.circle.fill"
+        case .lower: "arrow.down.circle.fill"
+        case .level: "gyroscope"
+        case .hold: "checkmark.circle.fill"
+        }
+    }
+
+    var guideVector: CGPoint {
+        switch self {
+        case .settle, .level, .hold: CGPoint(x: 0, y: 0)
+        case .left: CGPoint(x: -1, y: 0)
+        case .right: CGPoint(x: 1, y: 0)
+        case .away, .raise: CGPoint(x: 0, y: -1)
+        case .toward, .lower: CGPoint(x: 0, y: 1)
+        }
     }
 }
 
