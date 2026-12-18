@@ -239,7 +239,11 @@ private struct CaptureScreen: View {
                 Button {
                     Task { await model.capture() }
                 } label: {
-                    Label(model.isWorking ? "다중 시점 스캔 중…" : "다중 시점 스캔 시작", systemImage: "viewfinder")
+                    let isAnalyzing = (model.captureService as? ARKitCaptureService)?.isAnalyzingScan == true
+                    Label(
+                        isAnalyzing ? "윤곽·치수 분석 중…" : (model.isWorking ? "다중 시점 스캔 중…" : "다중 시점 스캔 시작"),
+                        systemImage: isAnalyzing ? "waveform.path.ecg" : "viewfinder"
+                    )
                 }
                 .buttonStyle(PrimaryActionButtonStyle())
                 .disabled(model.isWorking)
@@ -409,7 +413,7 @@ private struct MultiViewMotionGuide: View {
                                     )
                                     .frame(width: 7, height: 7)
                             }
-                            Text("확보한 시점 \(service.acceptedViewCount)/5")
+                            Text(service.isAnalyzingScan ? "촬영 완료 · 분석 중" : "확보한 시점 \(service.acceptedViewCount)/5")
                         }
                             .font(.caption2.monospacedDigit().weight(.bold))
                             .foregroundStyle(.white.opacity(0.78))

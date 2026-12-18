@@ -64,6 +64,7 @@ final class ExperienceModel: ObservableObject {
     }
 
     func capture() async {
+        guard !isWorking else { return }
         isWorking = true
         errorMessage = nil
         defer { isWorking = false }
@@ -79,8 +80,10 @@ final class ExperienceModel: ObservableObject {
             recognitionDraft = draft
             step = .review
         } catch is CancellationError {
+            (captureService as? ARKitCaptureService)?.pause()
             return
         } catch {
+            (captureService as? ARKitCaptureService)?.pause()
             errorMessage = error.localizedDescription
         }
     }
@@ -104,6 +107,7 @@ final class ExperienceModel: ObservableObject {
     }
 
     func retake() {
+        (captureService as? ARKitCaptureService)?.pause()
         recognitionDraft = nil
         currentSnapshot = nil
         recommendation = nil
@@ -168,6 +172,7 @@ final class ExperienceModel: ObservableObject {
     }
 
     func startOver() {
+        (captureService as? ARKitCaptureService)?.pause()
         solvingTask?.cancel()
         solvingTask = nil
         recognitionDraft = nil
