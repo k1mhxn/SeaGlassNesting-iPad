@@ -66,6 +66,7 @@ final class ARKitCaptureService: NSObject, ObservableObject, ExperienceCaptureSe
     var viewportSize = CGSize(width: 1_024, height: 768)
     private var hasStarted = false
     private var scanGeneration = 0
+    private var activeConfiguration: ARWorldTrackingConfiguration?
 
     func prepare() async throws {
         guard ARWorldTrackingConfiguration.isSupported,
@@ -88,8 +89,15 @@ final class ARKitCaptureService: NSObject, ObservableObject, ExperienceCaptureSe
                 configuration.frameSemantics.insert(.smoothedSceneDepth)
             }
             configuration.environmentTexturing = .none
+            activeConfiguration = configuration
             session.run(configuration, options: [.resetTracking, .removeExistingAnchors])
             hasStarted = true
+        } else if session.currentFrame == nil, let activeConfiguration {
+            // A preview can survive a temporary camera interruption while the
+            // ARSession itself stops producing frames. Re-running the same
+            // configuration without reset preserves world tracking and avoids
+            // forcing the visitor to leave the capture screen.
+            session.run(activeConfiguration, options: [])
         }
 
         // Match Measure's scan-first workflow: do not call the session ready just
@@ -112,30 +120,12 @@ final class ARKitCaptureService: NSObject, ObservableObject, ExperienceCaptureSe
     func capture(configuration _: ExperienceConfiguration) async throws -> RecognitionDraft {
         try await prepare()
         do {
-            let captures = try await captureReadyFrames()
+            let successful = try await captureReadyAnalyses()
             scanProgress = 0.97
             scanMotionCue = .hold
             scanGuidance = "촬영 완료 · 여러 시점의 윤곽과 LiDAR 치수를 분석하고 있습니다"
             isAnalyzingScan = true
-            let orientation = Self.interfaceOrientation
-            let viewport = viewportSize
             let draft = try await Task.detached(priority: .userInitiated) {
-                var successful: [VisionSeaGlassAnalyzer.Analysis] = []
-                for capture in captures {
-                    try Task.checkCancellation()
-                    if let analysis = try? VisionSeaGlassAnalyzer().analyze(
-                        frame: capture.frame,
-                        planeTransform: capture.planeTransform,
-                        interfaceOrientation: orientation,
-                        viewportSize: viewport,
-                        depthQuality: capture.depthQuality,
-                        maximumPieceCount: 20,
-                        planeSource: capture.planeSource
-                    ) {
-                        successful.append(analysis)
-                    }
-                }
-
                 // Every view may miss a transparent edge. Piece tracks are therefore
                 // built from all successful views in the shared desk coordinate
                 // system instead of requiring every frame to report the same count.
@@ -161,20 +151,12 @@ final class ARKitCaptureService: NSObject, ObservableObject, ExperienceCaptureSe
         }
     }
 
-    private struct ReadyCapture {
-        let frame: ARFrame
-        let planeTransform: simd_float4x4
-        let planeSource: String
-        let depthQuality: Double
-    }
-
     /// Collects two stable RGB/depth frames at each of five deliberate poses.
-    /// Keeping every slightly different ARFrame used hundreds of megabytes and
-    /// caused the live preview to stall before the third direction. A pose now
-    /// advances only after the device has reached the requested offset and has
-    /// remained still there; fast shaking can no longer complete the scan.
-    private func captureReadyFrames() async throws -> [ReadyCapture] {
-        var captures: [ReadyCapture] = []
+    /// Each accepted frame is analyzed immediately and released. Retaining ten
+    /// ARFrames also retained ten camera/depth CVPixelBuffers, which exhausted
+    /// ARKit's capture pool and made `currentFrame` stop advancing mid-scan.
+    private func captureReadyAnalyses() async throws -> [VisionSeaGlassAnalyzer.Analysis] {
+        var analyses: [VisionSeaGlassAnalyzer.Analysis] = []
         let generation = beginScanGeneration()
         defer { isAnalyzingScan = false }
 
@@ -184,9 +166,10 @@ final class ARKitCaptureService: NSObject, ObservableObject, ExperienceCaptureSe
         scanGuidance = "책상 기준면을 고정하는 중입니다. 중앙에서 잠시 멈춰 주세요"
         scanMotionCue = .settle
 
-        let initialDeadline = Date().addingTimeInterval(8)
-        var referenceFrame: ARFrame?
-        var referencePlane: DeskPlane?
+        let initialDeadline = Date().addingTimeInterval(10)
+        var referencePose: ScanReference?
+        var planeSamples: [DeskPlane] = []
+        var lastReferenceTimestamp = -Double.greatestFiniteMagnitude
         while Date() < initialDeadline {
             try ensureScanIsActive(generation)
             guard let frame = session.currentFrame,
@@ -197,18 +180,26 @@ final class ARKitCaptureService: NSObject, ObservableObject, ExperienceCaptureSe
             }
             if let plane = await estimateDeskPlane(for: frame),
                Self.poseCorrection(frame: frame, plane: plane.transform) == nil {
-                referenceFrame = frame
-                referencePlane = plane
-                break
+                referencePose = ScanReference(frame: frame)
+                if frame.timestamp > lastReferenceTimestamp + 0.08 {
+                    planeSamples.append(plane)
+                    lastReferenceTimestamp = frame.timestamp
+                }
+                if planeSamples.count >= 5 { break }
             }
-            try await Task.sleep(nanoseconds: 180_000_000)
+            try await Task.sleep(nanoseconds: 100_000_000)
         }
 
-        guard let referenceFrame, let referencePlane else {
+        guard let referencePose,
+              let referencePlane = Self.consensusDeskPlane(planeSamples) else {
             throw ExperienceServiceError.noStablePlane
         }
 
-        let referencePose = ScanReference(frame: referenceFrame)
+        // Every view must use one desk coordinate frame so that the same piece
+        // lands at the same metric centre while the iPad moves.
+        let analysisPlane = referencePlane
+        let orientation = Self.interfaceOrientation
+        let viewport = viewportSize
         let stages: [ScanMotionCue] = [.settle, .left, .right, .away, .toward]
         for (stageIndex, cue) in stages.enumerated() {
             try ensureScanIsActive(generation)
@@ -220,21 +211,21 @@ final class ARKitCaptureService: NSObject, ObservableObject, ExperienceCaptureSe
             let pair = try await collectStablePair(
                 for: cue,
                 reference: referencePose,
-                referencePlane: referencePlane,
+                referencePlane: analysisPlane,
+                orientation: orientation,
+                viewport: viewport,
                 generation: generation
             )
-            captures.append(contentsOf: pair)
+            analyses.append(contentsOf: pair)
             acceptedViewCount = stageIndex + 1
             scanProgress = min(0.92, Double(acceptedViewCount) / 5 * 0.92)
         }
 
-        if captures.count == 10,
-           let stable = Self.stabilizedPlaneCaptures(captures),
-           stable.count >= 8 {
+        if analyses.count >= 8 {
             acceptedViewCount = 5
             scanMotionCue = .hold
             scanGuidance = "5개 시점을 모두 확보했습니다. iPad를 중앙에서 멈춰 주세요"
-            return stable
+            return analyses
         }
         guard let frame = session.currentFrame else {
             throw ExperienceServiceError.captureUnavailable
@@ -270,15 +261,18 @@ final class ARKitCaptureService: NSObject, ObservableObject, ExperienceCaptureSe
         for cue: ScanMotionCue,
         reference: ScanReference,
         referencePlane: DeskPlane,
+        orientation: UIInterfaceOrientation,
+        viewport: CGSize,
         generation: Int
-    ) async throws -> [ReadyCapture] {
-        let deadline = Date().addingTimeInterval(cue == .settle ? 8 : 12)
+    ) async throws -> [VisionSeaGlassAnalyzer.Analysis] {
+        let deadline = Date().addingTimeInterval(cue == .settle ? 12 : 18)
         var previousPose: simd_float4x4?
         var stableSince: Date?
-        var firstStableFrame: ARFrame?
-        var firstStablePlane: DeskPlane?
+        var firstStableAnalysis: VisionSeaGlassAnalyzer.Analysis?
+        var firstStableTimestamp: TimeInterval?
         var lastFrameTimestamp = -Double.greatestFiniteMagnitude
         var lastFreshFrameAt = Date()
+        var recoveryAttempts = 0
 
         while Date() < deadline {
             try ensureScanIsActive(generation)
@@ -288,12 +282,28 @@ final class ARKitCaptureService: NSObject, ObservableObject, ExperienceCaptureSe
                 stableSince = nil
                 previousPose = nil
                 scanGuidance = "AR 추적을 회복하는 중입니다. iPad를 천천히 유지해 주세요"
+                if Date().timeIntervalSince(lastFreshFrameAt) > 3,
+                   recoveryAttempts < 2 {
+                    recoveryAttempts += 1
+                    resumeSessionWithoutReset()
+                    lastFrameTimestamp = -Double.greatestFiniteMagnitude
+                    lastFreshFrameAt = Date()
+                }
                 try await Task.sleep(nanoseconds: 100_000_000)
                 continue
             }
 
-            guard frame.timestamp > lastFrameTimestamp + 0.025 else {
-                if Date().timeIntervalSince(lastFreshFrameAt) > 1.5 {
+            // Any timestamp increase is a new ARFrame. Requiring 25 ms wrongly
+            // treated normal 60 fps frames (16.7 ms apart) as duplicates.
+            guard frame.timestamp > lastFrameTimestamp + 0.000_001 else {
+                let staleDuration = Date().timeIntervalSince(lastFreshFrameAt)
+                if staleDuration > 3, recoveryAttempts < 2 {
+                    recoveryAttempts += 1
+                    scanGuidance = "카메라 연결을 자동으로 복구하고 있습니다. 중앙에서 잠시 멈춰 주세요"
+                    resumeSessionWithoutReset()
+                    lastFrameTimestamp = -Double.greatestFiniteMagnitude
+                    lastFreshFrameAt = Date()
+                } else if staleDuration > 10 {
                     throw ExperienceServiceError.scanInterrupted
                 }
                 try await Task.sleep(nanoseconds: 80_000_000)
@@ -318,8 +328,8 @@ final class ARKitCaptureService: NSObject, ObservableObject, ExperienceCaptureSe
 
             guard reachedTarget else {
                 stableSince = nil
-                firstStableFrame = nil
-                firstStablePlane = nil
+                firstStableAnalysis = nil
+                firstStableTimestamp = nil
                 scanMotionCue = cue
                 scanGuidance = cue.instruction
                 try await Task.sleep(nanoseconds: 100_000_000)
@@ -328,8 +338,8 @@ final class ARKitCaptureService: NSObject, ObservableObject, ExperienceCaptureSe
 
             guard isStill else {
                 stableSince = nil
-                firstStableFrame = nil
-                firstStablePlane = nil
+                firstStableAnalysis = nil
+                firstStableTimestamp = nil
                 scanMotionCue = .hold
                 scanGuidance = "목표 위치에 도착했습니다. 약 0.4초 동안 멈춰 주세요"
                 try await Task.sleep(nanoseconds: 100_000_000)
@@ -343,19 +353,30 @@ final class ARKitCaptureService: NSObject, ObservableObject, ExperienceCaptureSe
             scanGuidance = "좋습니다. 같은 위치와 각도를 잠시 유지해 주세요"
 
             let stableDuration = Date().timeIntervalSince(stableSince ?? Date())
-            if stableDuration >= 0.22, firstStableFrame == nil,
-               let plane = await estimateDeskPlane(for: frame) {
-                firstStableFrame = frame
-                firstStablePlane = plane
+            if stableDuration >= 0.22, firstStableAnalysis == nil {
+                firstStableAnalysis = await analyzeAndRelease(
+                    frame: frame,
+                    plane: referencePlane,
+                    orientation: orientation,
+                    viewport: viewport
+                )
+                if firstStableAnalysis != nil {
+                    firstStableTimestamp = frame.timestamp
+                } else {
+                    stableSince = nil
+                }
             }
             if stableDuration >= 0.48,
-               let firstStableFrame,
-               let firstStablePlane,
-               frame.timestamp >= firstStableFrame.timestamp + 0.12,
-               let secondPlane = await estimateDeskPlane(for: frame) {
-                let first = await makeReadyCapture(frame: firstStableFrame, plane: firstStablePlane)
-                let second = await makeReadyCapture(frame: frame, plane: secondPlane)
-                return [first, second]
+               let firstStableAnalysis,
+               let firstStableTimestamp,
+               frame.timestamp >= firstStableTimestamp + 0.12,
+               let second = await analyzeAndRelease(
+                   frame: frame,
+                   plane: referencePlane,
+                   orientation: orientation,
+                   viewport: viewport
+               ) {
+                return [firstStableAnalysis, second]
             }
             try await Task.sleep(nanoseconds: 100_000_000)
         }
@@ -368,17 +389,25 @@ final class ARKitCaptureService: NSObject, ObservableObject, ExperienceCaptureSe
         }.value
     }
 
-    private func makeReadyCapture(frame: ARFrame, plane: DeskPlane) async -> ReadyCapture {
-        let quality = await Task.detached(priority: .userInitiated) {
-            (frame.smoothedSceneDepth ?? frame.sceneDepth)
+    private func analyzeAndRelease(
+        frame: ARFrame,
+        plane: DeskPlane,
+        orientation: UIInterfaceOrientation,
+        viewport: CGSize
+    ) async -> VisionSeaGlassAnalyzer.Analysis? {
+        await Task.detached(priority: .userInitiated) {
+            let quality = (frame.smoothedSceneDepth ?? frame.sceneDepth)
                 .map(DepthQualityEvaluator.evaluate) ?? 0
+            return try? VisionSeaGlassAnalyzer().analyze(
+                frame: frame,
+                planeTransform: plane.transform,
+                interfaceOrientation: orientation,
+                viewportSize: viewport,
+                depthQuality: quality,
+                maximumPieceCount: 20,
+                planeSource: plane.source
+            )
         }.value
-        return ReadyCapture(
-            frame: frame,
-            planeTransform: plane.transform,
-            planeSource: plane.source,
-            depthQuality: quality
-        )
     }
 
     private static func hasReached(
@@ -434,44 +463,44 @@ final class ARKitCaptureService: NSObject, ObservableObject, ExperienceCaptureSe
         }
     }
 
-    /// Uses one origin, orientation and consensus height for every view. Keeping
-    /// only the Y value while allowing X/Z to follow the camera made identical
-    /// glass land at a different 2-D coordinate in every frame, so screen-space
-    /// matching could silently join the wrong pieces.
-    private static func stabilizedPlaneCaptures(_ captures: [ReadyCapture]) -> [ReadyCapture]? {
-        let heights = captures.map { $0.planeTransform.columns.3.y }.sorted()
-        guard !heights.isEmpty else { return nil }
+    /// Requests fresh frames without resetting the world origin or discarding
+    /// the desk-plane coordinate system already used by accepted observations.
+    /// This is intentionally non-destructive: a brief iOS camera interruption
+    /// should not erase scan progress or create a different metric frame.
+    private func resumeSessionWithoutReset() {
+        guard hasStarted, let activeConfiguration else { return }
+        session.run(activeConfiguration, options: [])
+    }
+
+    /// Locks all views to one robust metric desk plane. Five independent raw /
+    /// smoothed LiDAR estimates are reduced to a median height before any glass
+    /// dimensions are calculated, preventing a single reflective-depth outlier
+    /// from scaling every contour incorrectly.
+    private static func consensusDeskPlane(_ samples: [DeskPlane]) -> DeskPlane? {
+        let heights = samples.map { $0.transform.columns.3.y }.sorted()
+        guard heights.count >= 3 else { return nil }
         let medianHeight = heights[heights.count / 2]
         let deviations = heights.map { abs($0 - medianHeight) }.sorted()
         let mad = deviations[deviations.count / 2]
         let heightTolerance = min(0.012, max(0.0045, mad * 3.5))
-        let heightInliers = captures.filter {
-            abs($0.planeTransform.columns.3.y - medianHeight) <= heightTolerance
+        let heightInliers = samples.filter {
+            abs($0.transform.columns.3.y - medianHeight) <= heightTolerance
         }
-        guard heightInliers.count >= 8 else { return nil }
-        let stableHeights = heightInliers.map { $0.planeTransform.columns.3.y }.sorted()
+        guard heightInliers.count >= 3 else { return nil }
+        let stableHeights = heightInliers.map { $0.transform.columns.3.y }.sorted()
         let consensusHeight = stableHeights[stableHeights.count / 2]
         let reference = heightInliers.min {
-            abs($0.planeTransform.columns.3.y - consensusHeight)
-                < abs($1.planeTransform.columns.3.y - consensusHeight)
+            abs($0.transform.columns.3.y - consensusHeight)
+                < abs($1.transform.columns.3.y - consensusHeight)
         }!
-        var consensusTransform = reference.planeTransform
+        var consensusTransform = reference.transform
         var consensusOrigin = consensusTransform.columns.3
         consensusOrigin.y = consensusHeight
         consensusTransform.columns.3 = consensusOrigin
-
-        return heightInliers.map { capture in
-            var transform = consensusTransform
-            var origin = consensusOrigin
-            origin.y = consensusHeight
-            transform.columns.3 = origin
-            return ReadyCapture(
-                frame: capture.frame,
-                planeTransform: transform,
-                planeSource: capture.planeSource,
-                depthQuality: capture.depthQuality
-            )
-        }
+        return DeskPlane(
+            transform: consensusTransform,
+            source: reference.source + " · 5프레임 기준면 합의"
+        )
     }
 
     nonisolated private static func deskPlane(in frame: ARFrame) -> DeskPlane? {
